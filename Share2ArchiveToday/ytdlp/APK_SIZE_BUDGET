@@ -1,0 +1,5 @@
+35133823
+# arm64 foss release APK bytes, recorded after adding Media3 Transformer (optional
+# Share/1080p re-encode), androidx.webkit (challenge/sign-in, BotGuard, PhantomJS shim)
+# and the HttpEngine / PO token / updater Python modules (+1.2 MB).
+# checkFossApkSize fails if a later build grows more than 3% past this.

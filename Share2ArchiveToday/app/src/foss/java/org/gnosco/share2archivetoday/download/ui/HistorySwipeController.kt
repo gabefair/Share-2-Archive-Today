@@ -3,7 +3,6 @@ package org.gnosco.share2archivetoday.download.ui
 import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
-import android.os.Build
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
@@ -66,11 +65,7 @@ class HistorySwipeController(
     }
 
     private fun confirmHaptic(view: View) {
-        if (Build.VERSION.SDK_INT >= 30) {
-            haptic(view, HapticFeedbackConstants.CONFIRM)
-        } else {
-            haptic(view, HapticFeedbackConstants.CLOCK_TICK)
-        }
+        haptic(view, HapticFeedbackConstants.CONFIRM)
     }
 
     override fun onTouch(v: View, event: MotionEvent): Boolean {

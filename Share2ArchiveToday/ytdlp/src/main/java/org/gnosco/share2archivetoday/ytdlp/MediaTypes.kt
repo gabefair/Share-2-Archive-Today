@@ -73,6 +73,11 @@ object MediaTypes {
         return if (preferAudio) "audio/*" else "application/octet-stream"
     }
 
+    fun isMediaFileName(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in VIDEO || ext in AUDIO
+    }
+
     fun sidecarMime(fileName: String): String {
         val lower = fileName.lowercase()
         if (lower.endsWith(".info.json")) return "application/json"

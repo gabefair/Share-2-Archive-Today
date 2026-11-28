@@ -13,6 +13,12 @@ object YtDlpFailureClassifier {
         HTTP_FORBIDDEN,
         HTTP_NOT_FOUND,
         PRIVATE_OR_LOGIN,
+        /**
+         * The site wants proof a human is there ("Sign in to confirm you're not a bot", a
+         * Cloudflare or captcha interstitial). Passing it once in the challenge WebView
+         * usually unblocks yt-dlp.
+         */
+        BOT_CHECK,
         GEO_BLOCKED,
         NETWORK,
         NO_FORMATS,
@@ -28,13 +34,24 @@ object YtDlpFailureClassifier {
     }
 
     fun classify(throwable: Throwable): Kind {
+        // Errors raised by the native engine carry their meaning in the type.
+        for (t in generateSequence(throwable) { it.cause }) {
+            when (t) {
+                is TransferCancelled -> return Kind.CANCELLED
+                is IncompleteTransferException -> return Kind.INCOMPLETE_FRAGMENTS
+                is ShortReadException -> return Kind.NETWORK
+                is UrlExpiredException -> return Kind.HTTP_FORBIDDEN
+                is HttpStatusException -> if (t.status == 404) return Kind.HTTP_NOT_FOUND
+                is UnsupportedRemuxException -> return Kind.MUX_FAILED
+            }
+        }
         val msg = rootMessage(throwable).lowercase()
         return when {
-            "downloadcancelled" in msg ||
-                "download cancelled" in msg ||
-                "media3 export cancelled" in msg ||
-                throwable is Media3Cancelled -> Kind.CANCELLED
+            "downloadcancelled" in msg || "download cancelled" in msg -> Kind.CANCELLED
             "unsupported url" in msg -> Kind.UNSUPPORTED_URL
+            // Before the 403 and "sign in" checks: these arrive as 403s and as
+            // "Sign in to confirm you're not a bot".
+            BOT_CHECK_MARKERS.any { it in msg } -> Kind.BOT_CHECK
             "http error 403" in msg || "error 403" in msg || "status code 403" in msg ->
                 Kind.HTTP_FORBIDDEN
             "http error 404" in msg || "error 404" in msg || "not found" in msg && "http" in msg ->
@@ -51,7 +68,9 @@ object YtDlpFailureClassifier {
                 "network is unreachable" in msg ||
                 "failed to establish" in msg ||
                 "name or service not known" in msg ||
-                "temporary failure in name resolution" in msg -> Kind.NETWORK
+                "temporary failure in name resolution" in msg ||
+                // Cronet (HttpEngine) error codes, e.g. net::ERR_INTERNET_DISCONNECTED.
+                "net::err_" in msg -> Kind.NETWORK
             "requested format is not available" in msg ||
                 "no video formats" in msg ||
                 "no formats found" in msg -> Kind.NO_FORMATS
@@ -59,11 +78,23 @@ object YtDlpFailureClassifier {
                 Kind.INCOMPLETE_FRAGMENTS
             "enospc" in msg || "no space left" in msg || "not enough space" in msg ->
                 Kind.NO_SPACE
-            "muxer" in msg || "exportexception" in msg || "transformer" in msg ->
-                Kind.MUX_FAILED
+            "muxer" in msg -> Kind.MUX_FAILED
             else -> Kind.OTHER
         }
     }
+
+    private val BOT_CHECK_MARKERS = listOf(
+        "not a bot",
+        "confirm you're not a robot",
+        "confirm you are not a robot",
+        "captcha",
+        "cloudflare",
+        "cf-mitigated",
+        "attention required",
+        "just a moment...",
+        "verify you are human",
+        "unusual traffic",
+    )
 
     /** Unwrap ExecutionException / cause chain and strip Chaquopy noise. */
     fun rootMessage(throwable: Throwable): String {

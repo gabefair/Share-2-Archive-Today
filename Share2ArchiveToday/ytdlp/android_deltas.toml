@@ -1,0 +1,148 @@
+# Every way this app departs from upstream yt-dlp.
+#
+# The submodule (third_party/yt-dlp) is never edited. Each Android difference is declared
+# here, kept as small as possible, and reported on every bump by tools/sync_ytdlp.py, which
+# writes ytdlp/UPSTREAM_DELTA.md. tools/trim_ytdlp.py applies [drop].
+#
+# Order of preference for a new Android swap:
+#   1. A public yt-dlp extension point ([[plugin]]): JS challenge / PO token providers,
+#      networking RequestHandlers, postprocessors. Upstream versions these deliberately.
+#   2. A runtime shim in ytdlp/src/main/python/android_shims.py ([[shim]]) that asserts the
+#      thing it replaces still exists.
+#   3. Build-time removal ([drop]). Never a hand rewrite, and never a build-time stub:
+#      behavioural deltas must be runtime shims so they also apply to a yt-dlp release
+#      installed by the in-app updater (ytdlp_updater.py).
+
+[upstream]
+repo = "https://github.com/yt-dlp/yt-dlp.git"
+pin_file = "ytdlp/YTDLP_PIN"
+changelog = "Changelog.md"
+# Bundled into the APK; the in-app updater only accepts releases whose SHA2-256SUMS carry a
+# valid signature from this key.
+signing_key = "public.key"
+
+[drop]
+# Removed from the packaged copy only.
+files = [
+    "yt_dlp/__main__.py",  # CLI entry point
+]
+dirs = [
+    "yt_dlp/__pyinstaller",  # desktop freezer hooks
+]
+
+[[shim]]
+module = "android_shims"
+targets = ["subprocess", "_posixsubprocess", "pty"]
+reason = """\
+Chaquopy can SIGSEGV in _posixsubprocess on some devices. Nothing yt-dlp spawns (ffmpeg, \
+JS runtimes) exists on device, so subprocess is replaced with a stub that always fails."""
+
+[[shim]]
+module = "android_shims.patch_external_downloaders"
+targets = ["yt_dlp.downloader.external"]
+reason = """\
+aria2c/curl/wget/ffmpeg do not exist in the app sandbox. Every ExternalFD subclass upstream \
+defines reports available() == False and FFmpegFD.can_merge_formats() == False. Fails if \
+ExternalFD, FFmpegFD, get_external_downloader or list_external_downloaders disappears."""
+
+[[shim]]
+module = "android_shims.patch_phantomjs"
+targets = ["yt_dlp.extractor.openload.PhantomJSwrapper"]
+reason = """\
+PhantomJS cannot be spawned. The wrapper is replaced by android_webview.WebViewPhantomJSwrapper, \
+which runs the same script in a headless WebView (HeadlessBrowser.kt) and keeps get()/execute()."""
+
+[[plugin]]
+api = "yt_dlp/extractor/youtube/jsc/provider.py"
+provider = "ytdlp/src/main/python/android_jsc.py:AndroidSandboxJCP"
+reason = """\
+Runs YouTube's n/sig challenge solver (EJS) on the WebView's V8 via \
+androidx.javascriptengine (or a hidden WebView) instead of a bundled Deno/QuickJS binary."""
+
+[[plugin]]
+api = "yt_dlp/extractor/youtube/pot/provider.py"
+provider = "ytdlp/src/main/python/android_pot.py:AndroidWebViewPTP"
+reason = """\
+Mints YouTube PO Tokens by running BotGuard in a headless WebView (PoTokenMinter.kt)."""
+
+[[plugin]]
+api = "yt_dlp/networking/common.py"
+provider = "ytdlp/src/main/python/android_net.py:AndroidHttpEngineRH"
+reason = """\
+Sends yt-dlp's own requests through the platform HttpEngine (Cronet): Chrome TLS fingerprint, \
+HTTP/2 and HTTP/3, shared connection pool with the native transfer. Registered as the \
+chrome:android impersonation target; urllib remains the fallback."""
+
+# Non-public yt-dlp symbols the app depends on. sync_ytdlp.py diffs each signature between
+# the old and new pin; a change here is the first thing to check after a bump.
+[[internal_api]]
+path = "yt_dlp/extractor/youtube/jsc/_builtin/ejs.py"
+symbol = "EJSBaseJCP._run_js_runtime"
+used_by = "android_jsc.AndroidSandboxJCP"
+
+[[internal_api]]
+path = "yt_dlp/extractor/youtube/jsc/_builtin/ejs.py"
+symbol = "EJSBaseJCP.is_available"
+used_by = "android_jsc.AndroidSandboxJCP"
+
+[[internal_api]]
+path = "yt_dlp/extractor/youtube/jsc/_builtin/ejs.py"
+symbol = "EJSBaseJCP._construct_stdin"
+used_by = "android_jsc.wrap_script (the script must stay valid inside a function scope)"
+
+[[internal_api]]
+path = "yt_dlp/YoutubeDL.py"
+symbol = "YoutubeDL.process_ie_result"
+used_by = "ytdlp_bridge.select_preset and resolve (re-runs format selection on a probe)"
+
+[[internal_api]]
+path = "yt_dlp/YoutubeDL.py"
+symbol = "YoutubeDL.process_info"
+used_by = "ytdlp_bridge.resolve (relies on skip_download writing sidecars without the merge guard)"
+
+[[internal_api]]
+path = "yt_dlp/cookies.py"
+symbol = "YoutubeDLCookieJar.get_cookie_header"
+used_by = "ytdlp_bridge._stream_plan and android_net (Cookie header for Kotlin transfers)"
+
+[[internal_api]]
+path = "yt_dlp/networking/_helper.py"
+symbol = "get_redirect_method"
+used_by = "android_net.AndroidHttpEngineRH (redirects are followed in Python)"
+
+[[internal_api]]
+path = "yt_dlp/extractor/openload.py"
+symbol = "PhantomJSwrapper.get"
+used_by = "android_webview.WebViewPhantomJSwrapper (must keep the same signature)"
+
+[[internal_api]]
+path = "yt_dlp/extractor/openload.py"
+symbol = "PhantomJSwrapper.execute"
+used_by = "android_webview.WebViewPhantomJSwrapper (must keep the same signature)"
+
+[watch]
+# Upstream areas whose changes affect behaviour the app re-implements natively.
+paths = [
+    "yt_dlp/extractor/youtube/jsc",
+    "yt_dlp/extractor/youtube/pot",
+    "yt_dlp/networking",
+    "yt_dlp/downloader/http.py",
+    "yt_dlp/downloader/hls.py",
+    "yt_dlp/downloader/dash.py",
+    "yt_dlp/downloader/fragment.py",
+    "yt_dlp/downloader/external.py",
+    "yt_dlp/postprocessor/ffmpeg.py",
+    "yt_dlp/utils/_utils.py",
+    "public.key",
+]
+
+[ejs]
+vendor_info = "yt_dlp/extractor/youtube/jsc/_builtin/vendor/_info.py"
+dir = "third_party/yt-dlp-ejs"
+lock_file = "third_party/yt-dlp-ejs/ejs.lock.json"
+pypi = "https://pypi.org/pypi/yt-dlp-ejs/{version}/json"
+
+[upstream_tests]
+# Run against the trimmed package that ships, from :ytdlp:check.
+unittest = ["test.test_YoutubeDL.TestFormatSelection"]
+pytest = ["test/test_jsc", "test/test_pot"]

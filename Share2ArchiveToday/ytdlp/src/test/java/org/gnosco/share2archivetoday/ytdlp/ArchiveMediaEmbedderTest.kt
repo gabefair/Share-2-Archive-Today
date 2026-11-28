@@ -51,6 +51,25 @@ class ArchiveMediaEmbedderTest {
         assertTrue(asLatin.contains("A short archival description."))
     }
 
+    @Test
+    fun embedRefusesToGrowALeadingMoovWithoutPadding() {
+        // moov before mdat with no free box to absorb growth: it would shift every chunk offset.
+        val mp4 = tmp.newFile("faststart.mp4")
+        val ftyp = box("ftyp", "isom".toByteArray() + byteArrayOf(0, 0, 0, 1) + "isom".toByteArray())
+        val original = ftyp + box("moov", box("free", ByteArray(4))) + box("mdat", ByteArray(8))
+        mp4.writeBytes(original)
+        val title = tmp.newFile("faststart.info.json").apply { writeText("""{"title":"T"}""") }
+
+        val result = ArchiveMediaEmbedder.embed(
+            media = mp4,
+            sidecars = listOf(DownloadSidecar(title.absolutePath, "infojson")),
+        )
+
+        assertTrue(result.embedded.isEmpty())
+        assertTrue(result.notes.single().contains("padding"))
+        assertTrue("file must be untouched", mp4.readBytes().contentEquals(original))
+    }
+
     /** ftyp + empty mdat + moov(mvhd-less stub trak-free) — enough for the box rewriter. */
     private fun writeMinimalMp4(file: File) {
         val ftyp = box(

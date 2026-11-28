@@ -4,356 +4,358 @@ import android.content.Context
 import android.util.Log
 import java.io.File
 import org.gnosco.share2archivetoday.download.history.BestPartialStore
+import org.gnosco.share2archivetoday.ytdlp.ArchiveManifest
 import org.gnosco.share2archivetoday.ytdlp.ArchiveMediaEmbedder
 import org.gnosco.share2archivetoday.ytdlp.DownloadSidecar
-import org.gnosco.share2archivetoday.ytdlp.Media3Muxer
+import org.gnosco.share2archivetoday.ytdlp.DownloadNaming
+import org.gnosco.share2archivetoday.ytdlp.Hashing
 import org.gnosco.share2archivetoday.ytdlp.MediaTypes
+import org.gnosco.share2archivetoday.ytdlp.Mp4MoovEditor
+import org.gnosco.share2archivetoday.ytdlp.NativeTransfer
+import org.gnosco.share2archivetoday.ytdlp.NativeUnsupportedException
+import org.gnosco.share2archivetoday.ytdlp.ResponseFacts
+import org.gnosco.share2archivetoday.ytdlp.StreamPlan
+import org.gnosco.share2archivetoday.ytdlp.StreamRemuxer
+import org.gnosco.share2archivetoday.ytdlp.TransferPlan
+import org.gnosco.share2archivetoday.ytdlp.UnsupportedRemuxException
+import org.gnosco.share2archivetoday.ytdlp.UrlExpiredException
+import org.gnosco.share2archivetoday.ytdlp.VideoTranscoder
 import org.gnosco.share2archivetoday.ytdlp.YtDlpBridge
-import org.gnosco.share2archivetoday.ytdlp.YtDlpFailureClassifier
+import org.json.JSONArray
 import org.json.JSONObject
 
-/** Runs yt-dlp download + optional Media3 mux/extract for [DownloadPipeline]. */
+/**
+ * Turns a [DownloadRequest] into one finished media file in the scratch directory.
+ *
+ * yt-dlp resolves the streams; [NativeTransfer] fetches them (yt-dlp's own downloader
+ * when a stream needs a feature the native engine lacks) and hashes each as received;
+ * [StreamRemuxer] merges or re-containers them when that is needed; [VideoTranscoder]
+ * optionally shrinks H.264 for Share/1080p; [ArchiveMediaEmbedder] writes tags, chapters,
+ * HDR boxes and audio-track grouping into the moov box in place.
+ */
 class DownloadExecutor(
     private val context: Context,
     private val bridge: YtDlpBridge,
     private val partials: BestPartialStore,
     private val onProgress: (downloaded: Long, total: Long) -> Unit,
     private val onStatus: (String) -> Unit,
-    private val cancelSignal: YtDlpBridge.CancelSignal? = null,
+    private val cancelled: () -> Boolean,
 ) {
 
-    /**
-     * One file to publish.
-     *
-     * @param nameSuffix appended to the shared base name, so the two halves of an
-     *   unmerged pair land next to each other as "<title>.video.mp4" / "<title>.audio.webm".
-     */
-    data class Artifact(
-        val file: File,
-        val mimeType: String,
-        val role: String,
-        val nameSuffix: String = "",
-    )
+    data class Artifact(val file: File, val mimeType: String, val role: String)
 
     data class Result(
         val primary: Artifact,
-        val extras: List<Artifact> = emptyList(),
         val sidecars: List<DownloadSidecar> = emptyList(),
         val provenance: JSONObject? = null,
-        /** Non-null when Media3 rewrote the container, for the manifest. */
+        /** Non-null when the container was rewritten on device, for the manifest. */
         val remuxTool: String? = null,
         val remuxOperation: String? = null,
         val notes: List<String> = emptyList(),
+        /** Streams exactly as the origin sent them, when the user asked to keep them. */
+        val originals: List<Artifact> = emptyList(),
+        val transcode: ArchiveManifest.Transcode? = null,
+        val containerEdits: List<String> = emptyList(),
     ) {
-        val allArtifacts: List<Artifact> get() = listOf(primary) + extras
+        val allArtifacts: List<Artifact> get() = listOf(primary)
     }
 
-    fun execute(
-        downloadId: String,
-        url: String,
-        videoFormatId: String?,
-        audioFormatIds: List<String>,
-        combinedFormatId: String?,
-        needsMux: Boolean,
-        audioOnly: Boolean,
-        requiresVideoExtract: Boolean,
-        archiveMetadata: Boolean = false,
-        includeComments: Boolean = false,
-        writeSubtitles: Boolean = false,
-    ): Result {
-        val work = partials.workDir(downloadId)
-        val options = YtDlpBridge.DownloadOptions(
-            archiveMetadata = archiveMetadata,
-            includeComments = includeComments,
-            writeSubtitles = writeSubtitles || archiveMetadata,
-            subtitleLangs = YtDlpBridge.defaultSubtitleLangs(context),
-        )
-        return when {
-            audioOnly && requiresVideoExtract && combinedFormatId != null ->
-                downloadThenExtractAudio(downloadId, url, combinedFormatId, work, options)
-
-            audioOnly && audioFormatIds.isNotEmpty() ->
-                downloadFirstWorkingAudio(downloadId, url, audioFormatIds, work, options)
-
-            needsMux && videoFormatId != null ->
-                downloadMux(downloadId, url, videoFormatId, audioFormatIds, work, options)
-
-            combinedFormatId != null -> {
-                if (options.archiveMetadata) onStatus("Fetching metadata…")
-                val result = fetch(downloadId, "combined", url, combinedFormatId, work, options)
-                val file = File(result.filepath)
-                Result(
-                    primary = Artifact(file, MediaTypes.forFile(file), "video"),
-                    sidecars = result.sidecars,
-                    provenance = result.provenance,
-                )
-            }
-
-            else -> error("Invalid download parameters")
-        }
-    }
-
-    private fun fetch(
-        downloadId: String,
-        role: String,
-        url: String,
-        formatSpec: String,
-        work: File,
-        options: YtDlpBridge.DownloadOptions,
-    ) = bridge.download(
-        url = url,
-        formatSpec = formatSpec,
-        outDir = work.absolutePath,
-        options = options,
-        onProgress = { onProgress(it.downloaded, it.total) },
-        cancelSignal = cancelSignal,
-        onLog = { level, message ->
-            if (level == "error") Log.w(TAG, "yt-dlp: $message") else Log.i(TAG, "yt-dlp: $message")
-        },
-    ).also { partials.considerPartial(downloadId, role, File(it.filepath)) }
-
-    private fun downloadFirstWorkingAudio(
-        downloadId: String,
-        url: String,
-        audioFormatIds: List<String>,
-        work: File,
-        options: YtDlpBridge.DownloadOptions,
-    ): Result {
-        var lastError: Throwable? = null
-        for (id in audioFormatIds) {
-            try {
-                if (options.archiveMetadata) onStatus("Fetching metadata…")
-                val result = fetch(downloadId, "audio", url, id, work, options)
-                val file = File(result.filepath)
-                return Result(
-                    primary = Artifact(
-                        file,
-                        MediaTypes.forFile(file, preferAudio = true),
-                        "audio",
-                    ),
-                    sidecars = result.sidecars,
-                    provenance = result.provenance,
-                )
-            } catch (t: Throwable) {
-                if (isCancelled(t)) throw t
-                lastError = t
-            }
-        }
-        throw lastError ?: IllegalStateException("No audio track downloaded")
-    }
-
-    private fun downloadThenExtractAudio(
-        downloadId: String,
-        url: String,
-        combinedFormatId: String,
-        work: File,
-        options: YtDlpBridge.DownloadOptions,
-    ): Result {
-        if (options.archiveMetadata) onStatus("Fetching metadata…")
-        val result = fetch(downloadId, "combined", url, combinedFormatId, work, options)
-        val av = File(result.filepath)
-        onStatus("Extracting audio…")
-        val out = File(work, "audio_only.m4a")
-        return try {
-            val audio = Media3Muxer(context).extractAudioBlocking(av, out) {
-            cancelSignal?.isCancelled() == true
-        }
-            Result(
-                // Deliberately not compared against the source file by size: the
-                // extracted track is always smaller than the video it came from.
-                primary = Artifact(audio, MediaTypes.forFile(audio, preferAudio = true), "audio"),
-                sidecars = result.sidecars,
-                provenance = result.provenance,
-                remuxTool = MEDIA3,
-                remuxOperation = "extract-audio",
-            )
-        } catch (t: Throwable) {
-            if (isCancelled(t) || t is org.gnosco.share2archivetoday.ytdlp.Media3Cancelled) throw t
-            Media3Muxer.logFailure(t)
-            onStatus("Couldn't extract audio — saving video")
-            Result(
-                primary = Artifact(av, MediaTypes.forFile(av), "video"),
-                sidecars = result.sidecars,
-                provenance = result.provenance,
-                notes = listOf(
-                    "Audio extraction failed on device (${short(t)}); " +
-                        "the complete audio/video file was saved instead.",
-                ),
-            )
-        }
-    }
-
-    private fun downloadMux(
-        downloadId: String,
-        url: String,
-        videoFormatId: String,
-        audioFormatIds: List<String>,
-        work: File,
-        options: YtDlpBridge.DownloadOptions,
-    ): Result {
-        if (options.archiveMetadata) onStatus("Fetching metadata…")
-        val ids = audioFormatIds.ifEmpty { error("No audio format ids for mux") }
-
-        // One extraction fetches both streams. Doing a separate extract_info per stream
-        // tripled the requests to the site for every merged download, which matters for
-        // a tool whose users care about not being rate-limited or blocked.
-        val pairTemplate = "stream_%(format_id)s.%(ext)s"
-        var pair: PairResult? = null
-        var lastError: Throwable? = null
-        for (aid in ids) {
-            try {
-                val result = fetch(
-                    downloadId,
-                    "pair",
-                    url,
-                    "$videoFormatId,$aid",
-                    work,
-                    options.copy(outTemplate = pairTemplate),
-                )
-                val v = result.fileFor(videoFormatId)
-                val a = result.fileFor(aid)
-                if (v == null || a == null) {
-                    // Some extractors collapse a comma selector to a single stream.
-                    lastError = IllegalStateException(
-                        "Expected two streams for $videoFormatId,$aid; got ${result.files.size}",
-                    )
-                    continue
-                }
-                pair = PairResult(File(v.path), File(a.path), result)
-                break
-            } catch (t: Throwable) {
-                if (isCancelled(t)) throw t
-                lastError = t
-            }
-        }
-
-        val resolved = pair ?: downloadStreamsSeparately(
-            downloadId, url, videoFormatId, ids, work, options, lastError,
-        )
-        val videoFile = resolved.video
-        val audio = resolved.audio
-        val video = resolved.result
-        partials.considerPartial(downloadId, "video", videoFile)
-        partials.considerPartial(downloadId, "audio", audio)
-
-        onStatus("Merging…")
-        val out = File(work, "merged.mp4")
-        return try {
-            val merged = Media3Muxer(context).muxBlocking(videoFile, audio, out) {
-                cancelSignal?.isCancelled() == true
-            }
-            partials.considerPartial(downloadId, "merged", merged)
-            var primaryFile = merged
-            val embedNotes = mutableListOf<String>()
-            if (options.archiveMetadata) {
-                onStatus("Embedding metadata…")
-                val embedded = ArchiveMediaEmbedder.embed(
-                    media = merged,
-                    sidecars = video.sidecars,
-                    titleFallback = video.title,
-                    provenance = video.provenance,
-                )
-                primaryFile = embedded.file
-                embedNotes += embedded.notes
-                if (embedded.embedded.isNotEmpty()) {
-                    Log.i(TAG, "Embedded into MP4: ${embedded.embedded}")
-                }
-            }
-            onStatus("Saving…")
-            Result(
-                primary = Artifact(primaryFile, MediaTypes.forFile(primaryFile), "video"),
-                sidecars = video.sidecars,
-                provenance = video.provenance,
-                remuxTool = MEDIA3,
-                remuxOperation = if (options.archiveMetadata) {
-                    "mux-audio-video+embed-metadata"
-                } else {
-                    "mux-audio-video"
-                },
-                notes = embedNotes,
-            )
-        } catch (t: Throwable) {
-            if (isCancelled(t)) throw t
-            // The transfer already succeeded; only the container step failed. Publishing
-            // both streams keeps the bytes, and the pair remuxes losslessly off-device.
-            Media3Muxer.logFailure(t)
-            onStatus("Couldn't merge — saving both streams")
-            Result(
-                primary = Artifact(videoFile, MediaTypes.forFile(videoFile), "video-stream", ".video"),
-                extras = listOf(
-                    Artifact(
-                        audio,
-                        MediaTypes.forFile(audio, preferAudio = true),
-                        "audio-stream",
-                        ".audio",
-                    ),
-                ),
-                sidecars = video.sidecars,
-                provenance = video.provenance,
-                notes = listOf(
-                    "On-device merge failed (${short(t)}). Video and audio were saved as " +
-                        "separate files; merge them losslessly with " +
-                        "\"ffmpeg -i *.video.* -i *.audio.* -c copy out.mkv\".",
-                ),
-            )
-        }
-    }
-
-    private class PairResult(
-        val video: File,
-        val audio: File,
-        val result: org.gnosco.share2archivetoday.ytdlp.DownloadResult,
+    private class Fetched(
+        val file: File,
+        val stream: StreamPlan,
+        val transfer: String,
+        val sha256: String,
+        val response: ResponseFacts?,
     )
 
-    /**
-     * Fallback for extractors that will not honour a comma format selector: fetch the
-     * streams one at a time, as before, at the cost of an extra extraction.
-     */
-    private fun downloadStreamsSeparately(
-        downloadId: String,
-        url: String,
-        videoFormatId: String,
-        audioFormatIds: List<String>,
-        work: File,
-        options: YtDlpBridge.DownloadOptions,
-        pairError: Throwable?,
-    ): PairResult {
-        Log.w(TAG, "Falling back to per-stream extraction", pairError)
-        val video = fetch(
-            downloadId, "video", url, videoFormatId, work,
-            options.copy(outTemplate = "video.%(ext)s"),
+    private class Finished(
+        val file: File,
+        val mime: String,
+        val operation: String?,
+        val remux: StreamRemuxer.Output?,
+    )
+
+    fun execute(request: DownloadRequest): Result {
+        val work = partials.workDir(request.downloadId)
+        val streamsDir = File(work, STREAMS_DIR).apply { mkdirs() }
+        val options = YtDlpBridge.DownloadOptions(
+            archiveMetadata = request.archiveMetadata,
+            includeComments = request.includeComments,
+            writeSubtitles = request.archiveMetadata,
+            subtitleLangs = YtDlpBridge.defaultSubtitleLangs(context),
         )
-        var lastError: Throwable? = pairError
-        for (aid in audioFormatIds) {
-            try {
-                val audio = fetch(
-                    downloadId, "audio", url, aid, work,
-                    options.copy(
-                        outTemplate = "audio_%(format_id)s.%(ext)s",
-                        archiveMetadata = false,
-                        writeSubtitles = false,
-                    ),
+
+        onStatus(if (request.archiveMetadata) "Fetching metadata…" else "Preparing…")
+        var plan = resolve(request, work, options)
+        val fetched = try {
+            if (plan.native) {
+                fetchNative(request, work, streamsDir, options, plan).also { plan = it.second }.first
+            } else {
+                fetchWithYtDlp(request, streamsDir, options, plan)
+            }
+        } catch (e: NativeUnsupportedException) {
+            // Discovered only once the stream was opened (e.g. a master or live playlist).
+            Log.i(TAG, "Native transfer unsupported (${e.message}); using yt-dlp")
+            fetchWithYtDlp(request, streamsDir, options, plan)
+        }
+
+        val notes = mutableListOf<String>()
+        val originals = if (request.keepOriginalStreams) preserveOriginals(work, fetched) else emptyList()
+
+        // Known before muxing, so the muxer can leave exactly enough room to write them.
+        val tags = if (request.archiveMetadata) {
+            ArchiveMediaEmbedder.prepare(plan.sidecars, plan.title ?: request.title, plan.provenance)
+        } else {
+            null
+        }
+        val reserve = Mp4MoovEditor.growthBound(
+            Mp4MoovEditor.Edits(udta = tags?.udta, hdr = HDR_PLACEHOLDER),
+        )
+        var finished = finish(request, work, fetched, notes, reserve)
+        finished.remux?.colorNotes?.let(notes::addAll)
+
+        var transcode: ArchiveManifest.Transcode? = null
+        val video = fetched.firstOrNull { it.stream.hasVideo }?.stream
+        if (request.transcode && !request.archiveMetadata && !request.audioOnly &&
+            VideoTranscoder.isLegacyCodec(video?.vcodec) && finished.mime.startsWith("video/")
+        ) {
+            onStatus("Re-encoding to save space…")
+            val result = VideoTranscoder(context, cancelled) { pct -> onStatus("Re-encoding… $pct%") }
+                .transcode(finished.file, work, video?.height, video?.tbr?.let { (it * 1000).toLong() })
+            if (result != null) {
+                transcode = ArchiveManifest.Transcode(
+                    sourceCodec = video?.vcodec,
+                    targetMime = result.targetMime,
+                    encoder = result.encoder,
+                    targetBitrate = result.targetBitrate,
+                    sourceBytes = result.sourceBytes,
+                    outputBytes = result.outputBytes,
                 )
-                return PairResult(File(video.filepath), File(audio.filepath), video)
-            } catch (t: Throwable) {
-                if (isCancelled(t)) throw t
-                lastError = t
+                notes += "Re-encoded ${video?.vcodec} to ${result.targetMime} with ${result.encoder}: " +
+                    "${result.sourceBytes} → ${result.outputBytes} bytes"
+                finished = Finished(result.file, "video/mp4", listOfNotNull(finished.operation, "transcode").joinToString(" + "), null)
+            } else {
+                notes += "Re-encode skipped: no hardware AV1/HEVC encoder, or no meaningful saving"
             }
         }
-        throw lastError ?: IllegalStateException("No audio track")
+
+        val edits = mutableListOf<String>()
+        if (MediaTypes.forFile(finished.file).endsWith("mp4")) {
+            val hdr = finished.remux?.hdrStaticInfo
+            val audioTracks = finished.remux?.audioTracks ?: 1
+            if (tags != null || hdr != null || audioTracks > 1) {
+                onStatus("Embedding metadata…")
+                val embedded = ArchiveMediaEmbedder.finalizeContainer(finished.file, tags, hdr, audioTracks)
+                notes += embedded.notes
+                edits += embedded.embedded
+            }
+        }
+
+        return Result(
+            primary = Artifact(finished.file, finished.mime, if (request.audioOnly) "audio" else "video"),
+            sidecars = plan.sidecars,
+            provenance = provenance(plan, fetched, finished.file),
+            remuxTool = when {
+                transcode != null -> TRANSFORMER
+                finished.operation != null -> MEDIA3
+                else -> null
+            },
+            remuxOperation = finished.operation,
+            notes = notes,
+            originals = originals,
+            transcode = transcode,
+            containerEdits = edits,
+        )
     }
 
-    /** Cancellation must abort the whole job, not be swallowed by a per-format retry loop. */
-    private fun isCancelled(t: Throwable): Boolean =
-        cancelSignal?.isCancelled() == true ||
-            t is org.gnosco.share2archivetoday.ytdlp.Media3Cancelled ||
-            YtDlpFailureClassifier.classify(t) == YtDlpFailureClassifier.Kind.CANCELLED
+    private fun resolve(
+        request: DownloadRequest,
+        work: File,
+        options: YtDlpBridge.DownloadOptions,
+    ): TransferPlan = bridge.resolve(request.url, request.formatIds, work.absolutePath, options, onLog = ::log)
 
-    private fun short(t: Throwable): String =
-        (t.message ?: t::class.java.simpleName).take(120)
+    /** Returns the files plus the plan in effect at the end (refreshed after a 403). */
+    private fun fetchNative(
+        request: DownloadRequest,
+        work: File,
+        dir: File,
+        options: YtDlpBridge.DownloadOptions,
+        initial: TransferPlan,
+    ): Pair<List<Fetched>, TransferPlan> {
+        var plan = initial
+        var refreshed = false
+        val progress = ProgressSum(plan.streams.size, onProgress)
+        val out = mutableListOf<Fetched>()
+        onStatus("Downloading…")
+        for (index in plan.streams.indices) {
+            while (true) {
+                val stream = plan.streams[index]
+                val transfer = NativeTransfer(context, cancelled) { done, total -> progress.update(index, done, total) }
+                try {
+                    val received = transfer.fetch(stream, streamFile(dir, stream))
+                    out += Fetched(received.file, stream, NATIVE, received.sha256, received.response)
+                    break
+                } catch (e: UrlExpiredException) {
+                    // Signed media URLs expire; one fresh extraction usually renews them.
+                    // Metadata and comments were written by the first resolve.
+                    if (refreshed) throw e
+                    refreshed = true
+                    onStatus("Refreshing link…")
+                    val fresh = resolve(request, work, options.copy(sidecars = false, reuseProbe = false))
+                    plan = fresh.copy(sidecars = initial.sidecars)
+                }
+            }
+        }
+        return out to plan
+    }
+
+    private fun fetchWithYtDlp(
+        request: DownloadRequest,
+        dir: File,
+        options: YtDlpBridge.DownloadOptions,
+        plan: TransferPlan,
+    ): List<Fetched> {
+        onStatus("Downloading…")
+        val result = bridge.download(
+            url = request.url,
+            // Comma: one extraction fetches every stream without asking for ffmpeg's merger.
+            formatSpec = request.formatIds.joinToString(","),
+            outDir = dir.absolutePath,
+            options = options.copy(
+                outTemplate = "ytdlp_%(format_id)s.%(ext)s",
+                archiveMetadata = false,
+                writeSubtitles = false,
+            ),
+            onProgress = { onProgress(it.downloaded, it.total) },
+            cancelSignal = { cancelled() },
+            onLog = ::log,
+        )
+        return request.formatIds.map { id ->
+            val file = result.fileFor(id)
+                ?: error("yt-dlp did not produce stream $id (got ${result.files.map { it.formatId }})")
+            val stream = plan.streams.firstOrNull { it.formatId == id } ?: plan.streams.first()
+            val path = File(file.path)
+            Fetched(path, stream, YTDLP, Hashing.sha256(path), response = null)
+        }
+    }
+
+    /**
+     * Keeps the streams as received. The remuxer only reads them, but a single delivered
+     * file is also the published file and may get metadata written into it, so that one is
+     * copied first.
+     */
+    private fun preserveOriginals(work: File, fetched: List<Fetched>): List<Artifact> {
+        val dir = File(work, ORIGINALS_DIR).apply { mkdirs() }
+        return fetched.map { f ->
+            val copy = File(dir, "f${DownloadNaming.sanitize(f.stream.formatId, maxChars = 40)}.${f.file.extension}")
+            if (!copy.isFile || copy.length() != f.file.length()) f.file.copyTo(copy, overwrite = true)
+            Artifact(copy, MediaTypes.forFile(copy, preferAudio = !f.stream.hasVideo), "original-stream")
+        }
+    }
+
+    /**
+     * Picks the file to publish. A single progressive stream is kept byte-for-byte as the
+     * origin delivered it. Merges, audio extraction and segmented streams go through the
+     * remuxer: concatenated HLS segments are MPEG-TS (or fragmented MP4), which yt-dlp would
+     * have fixed up with ffmpeg and which must not be published under an .mp4 name as-is.
+     */
+    private fun finish(
+        request: DownloadRequest,
+        work: File,
+        fetched: List<Fetched>,
+        notes: MutableList<String>,
+        reserveBytes: Int,
+    ): Finished {
+        val single = fetched.singleOrNull()
+        val segmented = fetched.any { it.stream.protocol.startsWith("m3u8") || it.stream.protocol.startsWith("http_dash") }
+        val extractAudio = request.audioOnly && fetched.any { it.stream.hasVideo }
+        if (single != null && !segmented && !extractAudio) {
+            return Finished(single.file, MediaTypes.forFile(single.file, preferAudio = request.audioOnly), null, null)
+        }
+
+        onStatus(if (fetched.size > 1) "Merging…" else "Finishing…")
+        val operation = when {
+            extractAudio -> "extract-audio"
+            fetched.size > 1 -> "mux-audio-video"
+            else -> "remux"
+        }
+        return try {
+            val output = StreamRemuxer(cancelled).remuxInputs(
+                inputs = fetched.map { StreamRemuxer.Input(it.file, it.stream.language) },
+                outDir = work,
+                baseName = OUTPUT_BASENAME,
+                audioOnly = request.audioOnly,
+                streamable = true,
+                allAudio = request.archiveMetadata,
+                reserveBytes = reserveBytes,
+            )
+            Finished(output.file, output.container.mimeType, operation, output)
+        } catch (e: UnsupportedRemuxException) {
+            if (single == null) throw e
+            notes += "Saved as delivered: ${e.message}"
+            Finished(single.file, MediaTypes.forFile(single.file, preferAudio = request.audioOnly), null, null)
+        }
+    }
+
+    private fun provenance(plan: TransferPlan, fetched: List<Fetched>, primary: File): JSONObject {
+        val p = plan.provenance?.let { JSONObject(it.toString()) } ?: JSONObject()
+        p.put(
+            "streams",
+            JSONArray().apply {
+                for (f in fetched) {
+                    put(
+                        JSONObject()
+                            .put("format_id", f.stream.formatId)
+                            .put("protocol", f.stream.protocol)
+                            .put("ext", f.file.extension)
+                            .put("vcodec", f.stream.vcodec ?: JSONObject.NULL)
+                            .put("acodec", f.stream.acodec ?: JSONObject.NULL)
+                            .put("language", f.stream.language ?: JSONObject.NULL)
+                            .put("format_note", f.stream.formatNote ?: JSONObject.NULL)
+                            .put("bytes", f.file.length())
+                            .put("sha256_as_received", f.sha256)
+                            .put("transfer", f.transfer)
+                            .put("response", f.response?.toJson() ?: JSONObject.NULL),
+                    )
+                }
+            },
+        )
+        p.put("container", primary.extension)
+        p.put("bytes", primary.length())
+        return p
+    }
+
+    private fun streamFile(dir: File, stream: StreamPlan): File =
+        File(dir, "stream_${DownloadNaming.sanitize(stream.formatId, maxChars = 40)}.${stream.ext}")
+
+    private fun log(level: String, message: String) {
+        if (level == "error") Log.w(TAG, "yt-dlp: $message") else Log.i(TAG, "yt-dlp: $message")
+    }
+
+    /** Combines per-stream progress into one figure for the notification. */
+    private class ProgressSum(count: Int, private val sink: (Long, Long) -> Unit) {
+        private val done = LongArray(count)
+        private val total = LongArray(count)
+
+        @Synchronized
+        fun update(index: Int, d: Long, t: Long) {
+            done[index] = d
+            total[index] = t
+            sink(done.sum(), total.sum())
+        }
+    }
 
     companion object {
         private const val TAG = "DownloadExecutor"
-        private const val MEDIA3 = "androidx.media3 Transformer"
+        private const val MEDIA3 = "androidx.media3 Mp4Muxer/OggMuxer"
+        private const val TRANSFORMER = "androidx.media3 Transformer"
+        private const val STREAMS_DIR = "streams"
+        private const val ORIGINALS_DIR = "originals"
+        private const val OUTPUT_BASENAME = "final"
+        const val NATIVE = "native"
+        const val YTDLP = "yt-dlp"
+
+        /** Any HDR source may need mastering/CLL boxes added; reserve room for them. */
+        private val HDR_PLACEHOLDER = Mp4MoovEditor.HdrStaticInfo(IntArray(8), 0, 0, 0, 0)
     }
 }

@@ -16,4 +16,38 @@
         <item name="android:windowMinWidthMinor">96%</item>
         <item name="android:windowCloseOnTouchOutside">true</item>
     </style>
+
+    <!-- Full-screen browser for bot checks and sign-in. -->
+    <style name="Theme.Share2Archive.Challenge" parent="@android:style/Theme.DeviceDefault.Light.NoActionBar" />
+
+    <!-- Quality picker options -->
+    <style name="DownloadNotice">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginBottom">4dp</item>
+        <item name="android:lineSpacingExtra">2dp</item>
+        <item name="android:textColor">#FFE65100</item>
+        <item name="android:textSize">12sp</item>
+    </style>
+
+    <style name="DownloadOption">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginTop">10dp</item>
+        <item name="android:checked">false</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:visibility">gone</item>
+    </style>
+
+    <style name="DownloadOptionHint">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginStart">32dp</item>
+        <item name="android:layout_marginTop">2dp</item>
+        <item name="android:layout_marginBottom">4dp</item>
+        <item name="android:lineSpacingExtra">2dp</item>
+        <item name="android:textColor">#99000000</item>
+        <item name="android:textSize">12sp</item>
+        <item name="android:visibility">gone</item>
+    </style>
 </resources>

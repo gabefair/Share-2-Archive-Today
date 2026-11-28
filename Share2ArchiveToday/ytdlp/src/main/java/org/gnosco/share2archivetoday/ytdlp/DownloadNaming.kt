@@ -25,28 +25,19 @@ object DownloadNaming {
     }
 
     /**
-     * Stable id for a (url, format) pair.
+     * Stable id for a (url, streams, preset) triple.
      *
-     * A random id per attempt meant the scratch directory was never reused, so yt-dlp's
-     * continuedl could never actually resume a download that had failed part-way.
+     * A random id per attempt meant the scratch directory was never reused, so a download
+     * that failed part-way could never resume. The preset is part of the key because the
+     * same combined stream can be saved as video or extracted to audio only.
      */
-    fun downloadId(
-        url: String,
-        videoFormatId: String?,
-        audioFormatIds: List<String>,
-        combinedFormatId: String?,
-    ): String {
-        val key = listOf(
-            url,
-            videoFormatId.orEmpty(),
-            audioFormatIds.joinToString(","),
-            combinedFormatId.orEmpty(),
-        ).joinToString("|")
+    fun downloadId(url: String, formatIds: List<String>, preset: String): String {
+        val key = listOf(url, formatIds.joinToString(","), preset).joinToString("|")
         val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))
         return digest.take(12).joinToString("") { "%02x".format(it) }
     }
 
-    /** "<base><suffix>.<ext>", e.g. "Clip.video.mp4" for an unmerged video stream. */
+    /** "<base><suffix>.<ext>", e.g. "Clip.mp4". */
     fun artifactName(baseName: String, nameSuffix: String, extension: String): String {
         val ext = extension.ifBlank { "bin" }.removePrefix(".")
         return "$baseName$nameSuffix.$ext"
@@ -64,7 +55,10 @@ object DownloadNaming {
         return baseName + suffix
     }
 
-    /** Folder for a download that saves more than one file. */
+    /**
+     * Per-download folder under `Downloaded Videos`.
+     * Every capture gets its own folder so media, manifest, and exported metadata stay paired.
+     */
     fun folderName(baseName: String, shortId: String): String =
         if (shortId.isBlank()) baseName else "$baseName [$shortId]"
 }

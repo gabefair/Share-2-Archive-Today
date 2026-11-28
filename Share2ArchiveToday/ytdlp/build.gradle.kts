@@ -17,7 +17,8 @@ android {
     compileSdk = 37
 
     defaultConfig {
-        minSdk = 24
+        // Only the foss/dev flavors consume this module, and both require API 34.
+        minSdk = 37
         ndk {
             // App flavors filter further; include emulator ABI for :dev builds.
             // FOSS ships arm64-v8a only (Chaquopy + yt-dlp size/compat).
@@ -25,13 +26,35 @@ android {
         }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         consumerProguardFiles("consumer-rules.pro")
+        // In-app yt-dlp updates (signature-verified). A store whose policy forbids
+        // downloading code can build with -Ps2a.ytdlpRuntimeUpdates=false.
+        val runtimeUpdates = (project.findProperty("s2a.ytdlpRuntimeUpdates") as String?)?.toBoolean() ?: true
+        buildConfigField("boolean", "YTDLP_RUNTIME_UPDATES", runtimeUpdates.toString())
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_21
         targetCompatibility = JavaVersion.VERSION_21
     }
+
+    sourceSets {
+        // JsSandboxBridgeInstrumentedTest runs the vendored EJS solver scripts on device.
+        getByName("androidTest") {
+            assets.srcDir(rootProject.file("third_party/yt-dlp-ejs/yt_dlp_ejs/yt/solver"))
+        }
+    }
 }
+
+/**
+ * App Python version. 3.13 rather than 3.14: Chaquopy's repository has Android wheels for
+ * pycryptodomex on 3.13 but not 3.14, and without it yt-dlp decrypts AES-128 HLS in pure
+ * Python. Chaquopy requires the build Python to have the same major.minor.
+ */
+val appPythonVersion = "3.13"
 
 /**
  * Host Python for trim + Chaquopy. Prefer a project venv (no system Python required).
@@ -39,7 +62,7 @@ android {
  * Resolution order:
  * 1. S2A_BUILD_PYTHON / CHAQUOPY_BUILD_PYTHON
  * 2. Share2ArchiveToday/.venv/bin/python3, then python
- * 3. On PATH: python3.14, python3, then python
+ * 3. On PATH: python3.13, python3, then python
  */
 fun findExecutable(vararg candidates: String): String? {
     val pathDirs = System.getenv("PATH")
@@ -71,33 +94,32 @@ val hostPython: String = run {
         .firstOrNull { it.canExecute() }
     if (venv != null) return@run venv.absolutePath
 
-    findExecutable("python3.14", "python3", "python")
+    findExecutable("python$appPythonVersion", "python3", "python")
         ?: "python3" // last resort; Exec/Chaquopy will surface a clear failure
 }
 
 /**
- * Checkout yt-dlp's latest GitHub *release* tag into third_party/yt-dlp before trim.
- *
- * Override with S2A_YTDLP_TAG=YYYY.MM.DD for reproducible / offline builds.
- * Needs network unless the desired tag is already checked out.
+ * Check out the yt-dlp release in ytdlp/YTDLP_PIN (S2A_YTDLP_TAG / S2A_YTDLP_LATEST=1
+ * override). No network when already on that tag. Bumping the pin is a deliberate step:
+ * `tools/sync_ytdlp.py --latest`, which also writes ytdlp/UPSTREAM_DELTA.md.
  */
-val fetchYtdlpLatest by tasks.registering(Exec::class) {
-    inputs.file(rootProject.file("tools/fetch_ytdlp_latest.py"))
+val ensureYtdlpPin by tasks.registering(Exec::class) {
+    inputs.file(rootProject.file("tools/sync_ytdlp.py"))
     inputs.file(rootProject.file("ytdlp/YTDLP_PIN"))
     outputs.file(rootProject.file("third_party/yt-dlp/yt_dlp/version.py"))
-    // When a pin is committed, Gradle can skip the fetch if the checkout already matches.
-    // Force latest with S2A_YTDLP_LATEST=1 (then the pin file alone is not enough).
     val forceLatest = System.getenv("S2A_YTDLP_LATEST").orEmpty() in setOf("1", "true", "yes")
     outputs.upToDateWhen { !forceLatest }
     workingDir = rootProject.projectDir
-    commandLine(hostPython, "tools/fetch_ytdlp_latest.py")
+    commandLine(hostPython, "tools/sync_ytdlp.py", "--ensure")
 }
 
 val trimYtdlp by tasks.registering(Exec::class) {
-    dependsOn(fetchYtdlpLatest)
+    dependsOn(ensureYtdlpPin)
     val outDir = layout.buildDirectory.dir("generated/ytdlp")
     inputs.dir(rootProject.file("third_party/yt-dlp/yt_dlp"))
+    inputs.dir(rootProject.file("third_party/yt-dlp-ejs"))
     inputs.file(rootProject.file("tools/trim_ytdlp.py"))
+    inputs.file(rootProject.file("ytdlp/android_deltas.toml"))
     outputs.dir(outDir)
     workingDir = rootProject.projectDir
     commandLine(
@@ -127,17 +149,71 @@ val pythonBridgeTest by tasks.registering(Exec::class) {
     }
 }
 
-tasks.named("check").configure { dependsOn(pythonBridgeTest) }
+/**
+ * yt-dlp's own tests for what the app relies on (format selection, JS challenge provider
+ * framework), run against the trimmed package that ships. Needs pytest in the build Python.
+ */
+val upstreamYtdlpTests by tasks.registering(Exec::class) {
+    dependsOn(trimYtdlp)
+    inputs.dir(layout.buildDirectory.dir("generated/ytdlp"))
+    inputs.file(rootProject.file("ytdlp/android_deltas.toml"))
+    outputs.file(layout.buildDirectory.file("upstream-tests.ok"))
+    workingDir = rootProject.projectDir
+    commandLine(hostPython, "ytdlp/src/test/python/run_upstream_tests.py")
+    doLast {
+        layout.buildDirectory.file("upstream-tests.ok").get().asFile.writeText("ok")
+    }
+}
+
+tasks.named("check").configure { dependsOn(pythonBridgeTest, upstreamYtdlpTests) }
 
 chaquopy {
     defaultConfig {
-        version = "3.14"
+        version = appPythonVersion
         buildPython(hostPython)
+        pip {
+            // Native AES for yt-dlp's fallback HLS downloader (encrypted segments).
+            install("pycryptodomex==3.21.0")
+        }
+        // Fail the build instead of silently shipping .py files compiled on-device.
+        pyc {
+            src = true
+            pip = true
+            stdlib = true
+        }
+        // EJS reads its solver scripts with importlib.resources; keep them as real files.
+        extractPackages("yt_dlp_ejs", "yt_dlp.extractor.youtube.jsc._builtin.vendor")
     }
     sourceSets {
         getByName("main") {
             srcDir(layout.buildDirectory.dir("generated/ytdlp"))
         }
+    }
+}
+
+/** The in-app updater only accepts releases signed by the key the pinned release ships. */
+abstract class CopySigningKey : DefaultTask() {
+    @get:InputFile
+    abstract val key: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun copy() {
+        val out = outputDir.get().asFile.apply { mkdirs() }
+        key.get().asFile.copyTo(File(out, "yt-dlp-signing-key.asc"), overwrite = true)
+    }
+}
+
+val copyYtdlpSigningKey by tasks.registering(CopySigningKey::class) {
+    dependsOn(ensureYtdlpPin)
+    key.set(rootProject.layout.projectDirectory.file("third_party/yt-dlp/public.key"))
+}
+
+androidComponents {
+    onVariants { variant ->
+        variant.sources.assets?.addGeneratedSourceDirectory(copyYtdlpSigningKey, CopySigningKey::outputDir)
     }
 }
 
@@ -151,8 +227,13 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.core)
     implementation(libs.kotlinx.coroutines.android)
-    implementation(libs.androidx.media3.transformer)
+    // Muxers copy streams; Transformer is used only for the optional Share/1080p re-encode.
+    implementation(libs.androidx.media3.muxer)
     implementation(libs.androidx.media3.common)
+    implementation(libs.androidx.media3.transformer)
+    implementation(libs.androidx.javascriptengine)
+    // WebView profiles for the challenge/sign-in sessions, BotGuard and the PhantomJS shim.
+    implementation(libs.androidx.webkit)
 
     testImplementation("junit:junit:4.13.2")
     // Real org.json on the unit-test classpath; the android.jar stub throws instead.

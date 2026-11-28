@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- RFC 3161 time-stamp replies are signed by the TSA, so plain HTTP cannot forge them;
+         DigiCert serves its TSA over HTTP only. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">timestamp.digicert.com</domain>
+    </domain-config>
+</network-security-config>

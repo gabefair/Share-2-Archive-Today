@@ -6,15 +6,15 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
-import android.os.Build
 import android.os.Bundle
 import android.util.Log
+import android.view.View
 import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import androidx.core.os.ConfigurationCompat
-import java.util.Locale
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -25,34 +25,36 @@ import org.gnosco.share2archivetoday.R
 import org.gnosco.share2archivetoday.download.DownloadErrorMessages
 import org.gnosco.share2archivetoday.download.OpenDownloadedMedia
 import org.gnosco.share2archivetoday.download.history.DownloadHistoryStore
-import org.gnosco.share2archivetoday.download.service.ActiveDownloadStatus
+import org.gnosco.share2archivetoday.download.history.HistoryEntry
 import org.gnosco.share2archivetoday.download.service.DownloadScheduler
-import org.gnosco.share2archivetoday.download.service.PendingShareQueue
-import org.gnosco.share2archivetoday.ytdlp.FormatInfo
+import org.gnosco.share2archivetoday.ytdlp.Preset
+import org.gnosco.share2archivetoday.ytdlp.PresetChoice
+import org.gnosco.share2archivetoday.ytdlp.PresetLabels
 import org.gnosco.share2archivetoday.ytdlp.ProbeResult
-import org.gnosco.share2archivetoday.ytdlp.QualityPickerModel
+import org.gnosco.share2archivetoday.ytdlp.VideoTranscoder
 import org.gnosco.share2archivetoday.ytdlp.YtDlpBridge
 import org.gnosco.share2archivetoday.ytdlp.YtDlpFailureClassifier
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlin.coroutines.resume
+
 /**
- * Share-target entry: clean URL -> duplicate check -> probe -> quality picker ->
- * optional cellular warning -> WorkManager download.
+ * Share-target entry: clean URL -> duplicate check -> probe -> preset picker ->
+ * optional cellular warning -> user-initiated download job.
+ *
+ * Three presets cover the people this app serves: Share (long videos, small file),
+ * 1080p, and Archive (max fidelity plus metadata). yt-dlp picks the streams for each,
+ * preferring AV1/Opus where offered since every supported device decodes them.
  */
 class DownloadVideoActivity : MainActivity() {
 
     private val job = Job()
+    /** (mime, codec name) of the hardware encoder a re-encode would use, or null. */
+    private var encoder: Pair<String, String>? = null
     private val scope = CoroutineScope(Dispatchers.Main + job)
-    private var cleanedUrl: String? = null
     private var pendingShareUrl: String? = null
+    private var urlAwaitingVerification: String? = null
 
-    override fun deferShareIntentHandling(): Boolean {
-        return Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+    override fun deferShareIntentHandling(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         if (deferShareIntentHandling()) {
@@ -76,7 +78,8 @@ class DownloadVideoActivity : MainActivity() {
         if (requestCode != REQ_NOTIF) return
         val granted = grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED
         if (!granted) {
-            // The download still runs, but with no progress and no cancel button, so say so.
+            // The download still runs (visible in the system Task Manager), just without
+            // progress in the shade.
             Toast.makeText(this, R.string.download_notifications_denied, Toast.LENGTH_LONG).show()
         }
         pendingShareUrl?.let { url ->
@@ -93,10 +96,6 @@ class DownloadVideoActivity : MainActivity() {
     override fun fourSteps(url: String) {
         val processed = processArchiveUrl(url)
         val cleaned = handleURL(processed)
-        cleanedUrl = cleaned
-        // Arriving via the "queued link ready" notification — drop it from the queue.
-        PendingShareQueue.remove(this, cleaned)
-        PendingShareQueue.remove(this, url)
 
         val history = DownloadHistoryStore(this)
         val existing = history.findSuccessful(cleaned)
@@ -109,161 +108,82 @@ class DownloadVideoActivity : MainActivity() {
 
     override fun shouldFinishAfterShareIntent(): Boolean = false
 
-    private enum class BusyChoice { WAIT, QUEUE, CANCEL_CURRENT, ABORT }
-
     private fun beginProbe(url: String) {
+        val progress = AlertDialog.Builder(this)
+            .setMessage(R.string.download_analyzing)
+            .setCancelable(true)
+            .setOnCancelListener { finish() }
+            .create()
+        progress.show()
+
         scope.launch {
             try {
                 Log.i(TAG, "Probe starting for $url")
-                val bridge = withContext(Dispatchers.IO) {
-                    YtDlpBridge.get(this@DownloadVideoActivity)
+                val probe = withContext(Dispatchers.IO) {
+                    YtDlpBridge.get(this@DownloadVideoActivity).probe(url)
+                }
+                encoder = withContext(Dispatchers.IO) { runCatching { VideoTranscoder.hardwareEncoder() }.getOrNull() }
+                runCatching { progress.dismiss() }
+                Log.i(TAG, "Probe ok: ${probe.title}, presets=${probe.presets.keys}")
+
+                if (!probe.webpageUrl.isNullOrBlank() && url != probe.webpageUrl) {
+                    Toast.makeText(applicationContext, R.string.download_playlist_first, Toast.LENGTH_LONG).show()
                 }
 
-                if (bridge.isBusy || ActiveDownloadStatus.snapshot().active) {
-                    when (askBusyChoice()) {
-                        BusyChoice.ABORT -> {
-                            finish()
-                            return@launch
-                        }
-                        BusyChoice.QUEUE -> {
-                            PendingShareQueue.enqueue(this@DownloadVideoActivity, url)
-                            Toast.makeText(
-                                applicationContext,
-                                R.string.download_busy_queued_toast,
-                                Toast.LENGTH_LONG,
-                            ).show()
-                            finish()
-                            return@launch
-                        }
-                        BusyChoice.CANCEL_CURRENT -> {
-                            val id = ActiveDownloadStatus.snapshot().downloadId
-                            DownloadScheduler.cancel(this@DownloadVideoActivity, id)
-                            Toast.makeText(
-                                applicationContext,
-                                R.string.download_busy_cancelled_toast,
-                                Toast.LENGTH_SHORT,
-                            ).show()
-                        }
-                        BusyChoice.WAIT -> Unit
-                    }
+                val history = DownloadHistoryStore(this@DownloadVideoActivity)
+                val existing = history.findSuccessful(probe.webpageUrl ?: url)
+                    ?: history.findSuccessfulByVideoId(probe.id)
+                if (existing != null && history.uriStillValid(this@DownloadVideoActivity, existing)) {
+                    offerExisting(existing) { showPresetPicker(url, probe) }
+                    return@launch
                 }
-
-                val progress = AlertDialog.Builder(this@DownloadVideoActivity)
-                    .setMessage(R.string.download_analyzing)
-                    .setCancelable(true)
-                    .setOnCancelListener { finish() }
-                    .create()
-                progress.show()
-
-                try {
-                    // Live status while queued behind a download (Wait or Cancel-in-progress).
-                    val busyWatcher = launch {
-                        while (isActive) {
-                            val snap = ActiveDownloadStatus.snapshot()
-                            if (bridge.isBusy || snap.active) {
-                                progress.setMessage(busyStatusText(snap))
-                            } else if (progress.isShowing) {
-                                progress.setMessage(getString(R.string.download_analyzing))
-                            }
-                            delay(400)
-                        }
-                    }
-                    val probe = withContext(Dispatchers.IO) { bridge.probe(url) }
-                    busyWatcher.cancel()
-                    Log.i(TAG, "Probe ok: ${probe.title}, ${probe.formats.size} formats")
-                    runCatching { progress.dismiss() }
-
-                    if (url != probe.webpageUrl && !probe.webpageUrl.isNullOrBlank()) {
-                        Toast.makeText(
-                            applicationContext,
-                            R.string.download_playlist_first,
-                            Toast.LENGTH_LONG,
-                        ).show()
-                    }
-
-                    val history = DownloadHistoryStore(this@DownloadVideoActivity)
-                    val existing = history.findSuccessful(probe.webpageUrl ?: url)
-                        ?: history.findSuccessfulByVideoId(probe.id)
-                    if (existing != null && history.uriStillValid(this@DownloadVideoActivity, existing)) {
-                        offerExisting(existing) {
-                            showQualityPicker(url, probe)
-                        }
-                        return@launch
-                    }
-
-                    showQualityPicker(url, probe)
-                } catch (t: Throwable) {
-                    runCatching { progress.dismiss() }
-                    throw t
-                }
+                showPresetPicker(url, probe)
             } catch (t: Throwable) {
-                Log.e(TAG, "Probe failed kind=${YtDlpFailureClassifier.classify(t)}", t)
+                runCatching { progress.dismiss() }
+                val kind = YtDlpFailureClassifier.classify(t)
+                Log.e(TAG, "Probe failed kind=$kind", t)
                 if (!isFinishing) {
-                    AlertDialog.Builder(this@DownloadVideoActivity)
+                    val dialog = AlertDialog.Builder(this@DownloadVideoActivity)
                         .setTitle(DownloadErrorMessages.title(this@DownloadVideoActivity, t))
                         .setMessage(DownloadErrorMessages.message(this@DownloadVideoActivity, t))
-                        .setPositiveButton(R.string.download_err_ok) { _, _ -> finish() }
                         .setOnCancelListener { finish() }
-                        .show()
-                }
-            }
-        }
-    }
-
-    private suspend fun askBusyChoice(): BusyChoice =
-        suspendCancellableCoroutine { cont ->
-            fun resumeOnce(choice: BusyChoice) {
-                if (cont.isActive) cont.resume(choice)
-            }
-            val dialog = AlertDialog.Builder(this)
-                .setTitle(R.string.download_busy_title)
-                .setMessage(busyStatusText(ActiveDownloadStatus.snapshot()))
-                .setPositiveButton(R.string.download_busy_wait) { _, _ ->
-                    resumeOnce(BusyChoice.WAIT)
-                }
-                .setNeutralButton(R.string.download_busy_queue) { _, _ ->
-                    resumeOnce(BusyChoice.QUEUE)
-                }
-                .setNegativeButton(R.string.download_busy_cancel_current) { _, _ ->
-                    resumeOnce(BusyChoice.CANCEL_CURRENT)
-                }
-                .setOnCancelListener { resumeOnce(BusyChoice.ABORT) }
-                .create()
-
-            val unsub = ActiveDownloadStatus.addListener { snap ->
-                if (dialog.isShowing) {
-                    runOnUiThread {
-                        if (dialog.isShowing) dialog.setMessage(busyStatusText(snap))
+                    if (kind == YtDlpFailureClassifier.Kind.BOT_CHECK ||
+                        kind == YtDlpFailureClassifier.Kind.PRIVATE_OR_LOGIN
+                    ) {
+                        dialog.setPositiveButton(R.string.download_verify_in_browser) { _, _ -> verifyInBrowser(url, kind) }
+                        dialog.setNegativeButton(R.string.download_cancel) { _, _ -> finish() }
+                    } else {
+                        dialog.setPositiveButton(R.string.download_err_ok) { _, _ -> finish() }
                     }
+                    dialog.show()
                 }
             }
-            cont.invokeOnCancellation {
-                unsub()
-                runCatching { if (dialog.isShowing) dialog.dismiss() }
-            }
-            dialog.setOnDismissListener { unsub() }
-            dialog.show()
         }
-
-    private fun busyStatusText(snap: ActiveDownloadStatus.Snapshot): String {
-        val detail = buildString {
-            val title = snap.title?.takeIf { it.isNotBlank() }
-            val prog = snap.progressLabel()
-            when {
-                title != null && prog != null -> {
-                    append(title)
-                    append("\n")
-                    append(prog)
-                }
-                title != null -> append(title)
-                prog != null -> append(prog)
-                else -> append(getString(R.string.download_waiting_busy))
-            }
-        }
-        return getString(R.string.download_busy_message, detail)
     }
 
-    private fun offerExisting(existing: org.gnosco.share2archivetoday.download.history.HistoryEntry, onAgain: () -> Unit) {
+    /** The person passes the site's check in a real browser; then the probe runs again. */
+    private fun verifyInBrowser(url: String, kind: YtDlpFailureClassifier.Kind) {
+        urlAwaitingVerification = url
+        val mode = if (kind == YtDlpFailureClassifier.Kind.PRIVATE_OR_LOGIN) {
+            ChallengeActivity.MODE_SIGN_IN
+        } else {
+            ChallengeActivity.MODE_CHALLENGE
+        }
+        @Suppress("DEPRECATION")
+        startActivityForResult(ChallengeActivity.intent(this, url, mode), REQ_CHALLENGE)
+    }
+
+    @Deprecated("Activity results without AndroidX")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION")
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_CHALLENGE) return
+        val url = urlAwaitingVerification
+        urlAwaitingVerification = null
+        if (resultCode == RESULT_OK && url != null) beginProbe(url) else finish()
+    }
+
+    private fun offerExisting(existing: HistoryEntry, onAgain: () -> Unit) {
         AlertDialog.Builder(this)
             .setTitle(R.string.download_already_title)
             .setItems(
@@ -275,10 +195,7 @@ class DownloadVideoActivity : MainActivity() {
             ) { _, which ->
                 when (which) {
                     0 -> {
-                        OpenDownloadedMedia.open(
-                            this,
-                            android.net.Uri.parse(existing.mediaStoreUri!!),
-                        )
+                        OpenDownloadedMedia.open(this, android.net.Uri.parse(existing.mediaStoreUri!!))
                         window.decorView.post { finish() }
                     }
                     1 -> onAgain()
@@ -289,72 +206,10 @@ class DownloadVideoActivity : MainActivity() {
             .show()
     }
 
-    private data class Choice(
-        val label: String,
-        val isAudio: Boolean,
-        val videoIndex: Int = -1,
-    )
-
-    private fun showQualityPicker(originalUrl: String, probe: ProbeResult) {
-        val downloadUrl = probe.webpageUrl ?: originalUrl
-        val title = probe.title
-        val formats = probe.formats
-        val durationSec = probe.duration
-        val videoId = probe.id
-        val webpageUrl = probe.webpageUrl
-
-        val langs = preferredAudioLanguages()
-        val audio = QualityPickerModel.bestAudioOnly(formats, durationSec, langs)
-
-        val content = layoutInflater.inflate(R.layout.dialog_download_quality, null)
-        val listView = content.findViewById<android.widget.ListView>(R.id.quality_list)
-        val maxQuality = content.findViewById<CheckBox>(R.id.quality_max_quality)
-        val archiveMeta = content.findViewById<CheckBox>(R.id.quality_archive_meta)
-        val includeComments = content.findViewById<CheckBox>(R.id.quality_include_comments)
-
-        // Comments are a separate, much more expensive opt-in than the rest of the metadata.
-        includeComments.isEnabled = false
-        archiveMeta.setOnCheckedChangeListener { _, checked ->
-            includeComments.isEnabled = checked
-            if (!checked) includeComments.isChecked = false
-        }
-
-        var videos: List<QualityPickerModel.VideoOption> = emptyList()
-        var choices: List<Choice> = emptyList()
-
-        fun rebuild(archiveMode: Boolean) {
-            videos = QualityPickerModel.buildVideoOptions(formats, durationSec, langs, archiveMode)
-            choices = buildList {
-                videos.forEachIndexed { index, opt ->
-                    add(Choice(videoLabel(opt, archiveMode), isAudio = false, videoIndex = index))
-                }
-                if (audio.formatId != null) {
-                    add(
-                        Choice(
-                            label = buildString {
-                                append(getString(R.string.download_audio_only))
-                                append(" — ")
-                                append(formatSize(audio.estimatedBytes))
-                                if (audio.requiresVideoExtract) append(" (extract)")
-                            },
-                            isAudio = true,
-                        )
-                    )
-                }
-            }
-            listView.adapter = android.widget.ArrayAdapter(
-                this,
-                android.R.layout.simple_list_item_single_choice,
-                choices.map { it.label },
-            )
-            listView.choiceMode = android.widget.ListView.CHOICE_MODE_SINGLE
-            listView.setItemChecked(0, true)
-            sizeList(listView)
-        }
-
-        rebuild(archiveMode = false)
-
-        if (videos.isEmpty() && audio.formatId == null) {
+    private fun showPresetPicker(originalUrl: String, probe: ProbeResult) {
+        val videoPresets = VIDEO_PRESETS.filter { it in probe.presets }
+        val audio = probe.presets[Preset.AUDIO]
+        if (videoPresets.isEmpty() && audio == null) {
             AlertDialog.Builder(this)
                 .setTitle(R.string.download_err_title)
                 .setMessage(R.string.download_err_no_formats)
@@ -364,199 +219,182 @@ class DownloadVideoActivity : MainActivity() {
             return
         }
 
-        maxQuality.setOnCheckedChangeListener { _, checked -> rebuild(checked) }
+        val content = layoutInflater.inflate(R.layout.dialog_download_quality, null)
+        val cards = content.findViewById<LinearLayout>(R.id.quality_presets)
+        val compat = Option(content, R.id.quality_compat, R.id.quality_compat_hint)
+        val transcode = Option(content, R.id.quality_transcode, R.id.quality_transcode_hint)
+        val comments = Option(content, R.id.quality_include_comments, R.id.quality_include_comments_hint)
+        val originals = Option(content, R.id.quality_keep_originals, R.id.quality_keep_originals_hint)
+        val timestamp = Option(content, R.id.quality_timestamp, R.id.quality_timestamp_hint)
+        if (probe.isYouTube && !probe.jsChallengesSolved) {
+            content.findViewById<View>(R.id.quality_js_notice).visibility = View.VISIBLE
+        }
+        if (probe.genericFallback) {
+            content.findViewById<View>(R.id.quality_generic_notice).visibility = View.VISIBLE
+        }
+        val encoderName = encoder?.first?.let { if (it.endsWith("av01")) "AV1" else "HEVC" }
+        encoderName?.let { transcode.box.text = getString(R.string.download_transcode, it) }
 
-        AlertDialog.Builder(this)
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        originals.box.isChecked = prefs.getBoolean(KEY_KEEP_ORIGINALS, false)
+        timestamp.box.isChecked = prefs.getBoolean(KEY_TIMESTAMP, false)
+        transcode.box.isChecked = prefs.getBoolean(KEY_TRANSCODE, true)
+        val remembered = Preset.fromKey(prefs.getString(KEY_LAST_PRESET, null))
+        compat.box.isChecked = remembered == Preset.SHARE_COMPAT
+        var selected = (if (remembered == Preset.SHARE_COMPAT) Preset.SHARE else remembered)
+            ?.takeIf { it in videoPresets }
+            ?: videoPresets.firstOrNull { it == Preset.HD }
+            ?: videoPresets.firstOrNull()
+        val cardViews = mutableMapOf<Preset, View>()
+
+        fun effective(preset: Preset): Preset =
+            if (preset == Preset.SHARE && compat.box.isChecked && Preset.SHARE_COMPAT in probe.presets) {
+                Preset.SHARE_COMPAT
+            } else {
+                preset
+            }
+
+        fun refreshOptions() {
+            val preset = selected ?: return
+            val archive = preset == Preset.ARCHIVE
+            val choice = probe.presets[effective(preset)]
+            compat.show(preset == Preset.SHARE && Preset.SHARE_COMPAT in probe.presets)
+            transcode.show(
+                !archive && encoderName != null && effective(preset) != Preset.SHARE_COMPAT &&
+                    VideoTranscoder.isLegacyCodec(choice?.vcodec),
+            )
+            comments.show(archive)
+            originals.show(archive)
+            timestamp.show(archive)
+        }
+
+        fun select(preset: Preset) {
+            selected = preset
+            cardViews.forEach { (p, v) -> v.isActivated = p == preset }
+            if (preset != Preset.ARCHIVE) comments.box.isChecked = false
+            refreshOptions()
+        }
+        compat.box.setOnCheckedChangeListener { _, _ -> refreshOptions() }
+
+        for (preset in videoPresets) {
+            val choice = probe.presets.getValue(preset)
+            val card = layoutInflater.inflate(R.layout.item_download_preset, cards, false)
+            card.findViewById<TextView>(R.id.preset_title).text = getString(titleFor(preset))
+            card.findViewById<TextView>(R.id.preset_detail).text =
+                PresetLabels.detail(choice).ifEmpty { getString(R.string.download_size_unknown) }
+            card.findViewById<TextView>(R.id.preset_description).text = getString(descriptionFor(preset))
+            card.setOnClickListener { select(preset) }
+            cards.addView(card)
+            cardViews[preset] = card
+        }
+        selected?.let(::select)
+
+        val builder = AlertDialog.Builder(this)
             .setTitle(R.string.download_pick_quality)
             .setView(content)
-            .setPositiveButton(R.string.download_pick_download) { _, _ ->
-                val which = listView.checkedItemPosition.coerceAtLeast(0)
-                val choice = choices.getOrNull(which) ?: return@setPositiveButton
-                val meta = archiveMeta.isChecked
-                val comments = meta && includeComments.isChecked
-                if (choice.isAudio) {
-                    onAudioChosen(
-                        originalUrl, downloadUrl, title, audio, formats, langs,
-                        meta, comments, videoId, webpageUrl,
-                    )
-                } else {
-                    val opt = videos[choice.videoIndex]
-                    maybeWarnCellular(opt.estimatedBytes) {
-                        startVideo(
-                            originalUrl, downloadUrl, title, opt, formats, langs,
-                            meta, comments, videoId, webpageUrl,
-                        )
-                    }
-                }
-            }
             .setNegativeButton(R.string.download_cancel) { _, _ -> finish() }
             .setOnCancelListener { finish() }
-            .show()
-    }
-
-    private fun videoLabel(opt: QualityPickerModel.VideoOption, archiveMode: Boolean): String =
-        buildString {
-            append(opt.label)
-            append(" — ")
-            append(formatSize(opt.estimatedBytes))
-            if (archiveMode) {
-                opt.codecSummary?.let { append(" · ").append(it) }
-            }
-            if (opt.needsMux) {
-                append(" · ")
-                append(
-                    getString(
-                        if (opt.muxRisk) R.string.download_mux_risk_note
-                        else R.string.download_mux_note
-                    )
+        if (videoPresets.isNotEmpty()) {
+            builder.setPositiveButton(R.string.download_pick_download) { _, _ ->
+                val preset = effective(selected ?: return@setPositiveButton)
+                val archive = preset == Preset.ARCHIVE
+                prefs.edit()
+                    .putString(KEY_LAST_PRESET, preset.key)
+                    .apply { if (transcode.visible) putBoolean(KEY_TRANSCODE, transcode.box.isChecked) }
+                    .apply {
+                        if (archive) {
+                            putBoolean(KEY_KEEP_ORIGINALS, originals.box.isChecked)
+                            putBoolean(KEY_TIMESTAMP, timestamp.box.isChecked)
+                        }
+                    }
+                    .apply()
+                start(
+                    originalUrl, probe, preset, probe.presets.getValue(preset),
+                    Options(
+                        includeComments = archive && comments.box.isChecked,
+                        transcode = transcode.visible && transcode.box.isChecked,
+                        keepOriginalStreams = archive && originals.box.isChecked,
+                        timestampProof = archive && timestamp.box.isChecked,
+                    ),
                 )
             }
         }
-
-    /** Size the list so it doesn't collapse inside AlertDialog. */
-    private fun sizeList(listView: android.widget.ListView) {
-        listView.post {
-            var total = 0
-            val adapter = listView.adapter ?: return@post
-            val maxRows = minOf(adapter.count, 6)
-            for (i in 0 until maxRows) {
-                val row = adapter.getView(i, null, listView)
-                row.measure(
-                    android.view.View.MeasureSpec.makeMeasureSpec(
-                        listView.width,
-                        android.view.View.MeasureSpec.EXACTLY,
-                    ),
-                    android.view.View.MeasureSpec.makeMeasureSpec(
-                        0,
-                        android.view.View.MeasureSpec.UNSPECIFIED,
-                    ),
-                )
-                total += row.measuredHeight
+        if (audio != null) {
+            builder.setNeutralButton(R.string.download_audio_only) { _, _ ->
+                start(originalUrl, probe, Preset.AUDIO, audio, Options())
             }
-            listView.layoutParams = listView.layoutParams.apply { height = total }
-            listView.requestLayout()
+        }
+        builder.show()
+    }
+
+    /** A checkbox and its hint, shown or hidden together. */
+    private class Option(root: View, boxId: Int, hintId: Int) {
+        val box: CheckBox = root.findViewById(boxId)
+        private val hint: View = root.findViewById(hintId)
+        val visible: Boolean get() = box.visibility == View.VISIBLE
+
+        fun show(show: Boolean) {
+            box.visibility = if (show) View.VISIBLE else View.GONE
+            hint.visibility = box.visibility
         }
     }
 
-    private fun onAudioChosen(
+    private data class Options(
+        val includeComments: Boolean = false,
+        val transcode: Boolean = false,
+        val keepOriginalStreams: Boolean = false,
+        val timestampProof: Boolean = false,
+    )
+
+    private fun start(
         originalUrl: String,
-        downloadUrl: String,
-        title: String,
-        audio: QualityPickerModel.AudioOption,
-        formats: List<FormatInfo>,
-        langs: List<String>,
-        archiveMetadata: Boolean,
-        includeComments: Boolean,
-        videoId: String?,
-        webpageUrl: String?,
+        probe: ProbeResult,
+        preset: Preset,
+        choice: PresetChoice,
+        options: Options,
     ) {
-        val audioId = audio.formatId
-        if (audioId == null) {
-            Toast.makeText(this, R.string.download_err_no_formats, Toast.LENGTH_LONG).show()
+        maybeWarnCellular(choice.estimatedBytes) { wifiOnly ->
+            val scheduled = DownloadScheduler.start(
+                this,
+                url = probe.webpageUrl ?: originalUrl,
+                title = probe.title,
+                originalUrl = originalUrl,
+                preset = preset,
+                formatIds = choice.formatIds,
+                includeComments = options.includeComments,
+                estimatedBytes = choice.estimatedBytes,
+                webpageUrl = probe.webpageUrl,
+                videoId = probe.id,
+                wifiOnly = wifiOnly,
+                transcode = options.transcode,
+                keepOriginalStreams = options.keepOriginalStreams,
+                timestampProof = options.timestampProof,
+            )
+            Toast.makeText(
+                applicationContext,
+                when {
+                    !scheduled -> R.string.download_schedule_failed
+                    wifiOnly -> R.string.download_waiting_for_wifi
+                    else -> R.string.download_continue_in_notifications
+                },
+                Toast.LENGTH_LONG,
+            ).show()
             finish()
-            return
-        }
-        val proceed = {
-            maybeWarnCellular(audio.estimatedBytes) {
-                val ranked = QualityPickerModel.rankedAudioFormatIds(formats, langs)
-                val ids = when {
-                    audio.requiresVideoExtract -> emptyList()
-                    ranked.isNotEmpty() -> ranked
-                    else -> listOf(audioId)
-                }
-                DownloadScheduler.start(
-                    this,
-                    url = downloadUrl,
-                    originalUrl = originalUrl,
-                    title = title,
-                    audioFormatIds = ids,
-                    combinedFormatId = if (audio.requiresVideoExtract) audioId else null,
-                    needsMux = false,
-                    audioOnly = true,
-                    requiresVideoExtract = audio.requiresVideoExtract,
-                    archiveMetadata = archiveMetadata,
-                    includeComments = includeComments,
-                    estimatedBytes = audio.estimatedBytes,
-                    webpageUrl = webpageUrl,
-                    videoId = videoId,
-                    wifiOnly = false,
-                )
-                toastDownloadContinuing()
-                finish()
-            }
-        }
-        if (audio.requiresVideoExtract) {
-            AlertDialog.Builder(this)
-                .setTitle(R.string.download_audio_extract_title)
-                .setMessage(R.string.download_audio_extract_message)
-                .setPositiveButton(R.string.download_continue) { _, _ -> proceed() }
-                .setNegativeButton(R.string.download_cancel) { _, _ -> finish() }
-                .setOnCancelListener { finish() }
-                .show()
-        } else {
-            proceed()
         }
     }
 
-    private fun startVideo(
-        originalUrl: String,
-        downloadUrl: String,
-        title: String,
-        opt: QualityPickerModel.VideoOption,
-        formats: List<FormatInfo>,
-        langs: List<String>,
-        archiveMetadata: Boolean,
-        includeComments: Boolean,
-        videoId: String?,
-        webpageUrl: String?,
-    ) {
-        val preferred = opt.audioFormatId
-        val ranked = QualityPickerModel.rankedAudioFormatIds(formats, langs, forMux = opt.needsMux)
-        val audioIds = when {
-            !opt.needsMux -> emptyList()
-            preferred != null -> listOf(preferred) + ranked.filter { it != preferred }
-            else -> ranked
-        }
-        DownloadScheduler.start(
-            this,
-            url = downloadUrl,
-            originalUrl = originalUrl,
-            title = title,
-            videoFormatId = if (opt.needsMux) opt.videoFormatId else null,
-            audioFormatIds = audioIds,
-            combinedFormatId =
-                if (!opt.needsMux) (opt.combinedFormatId ?: opt.videoFormatId) else null,
-            needsMux = opt.needsMux,
-            audioOnly = false,
-            archiveMetadata = archiveMetadata,
-            includeComments = includeComments,
-            estimatedBytes = opt.estimatedBytes,
-            webpageUrl = webpageUrl,
-            videoId = videoId,
-        )
-        toastDownloadContinuing()
-        finish()
-    }
-
-    private fun toastDownloadContinuing() {
-        // Application context so the toast survives finish() of this dialog host activity.
-        Toast.makeText(
-            applicationContext,
-            R.string.download_continue_in_notifications,
-            Toast.LENGTH_LONG,
-        ).show()
-    }
-
-    private fun maybeWarnCellular(estimatedBytes: Long?, onContinue: () -> Unit) {
+    /** @param onContinue receives true when the download should wait for an unmetered network. */
+    private fun maybeWarnCellular(estimatedBytes: Long?, onContinue: (wifiOnly: Boolean) -> Unit) {
         if (!isMetered()) {
-            onContinue()
+            onContinue(false)
             return
         }
-        val size = formatSize(estimatedBytes)
+        val size = PresetLabels.size(estimatedBytes) ?: getString(R.string.download_size_unknown)
         AlertDialog.Builder(this)
             .setTitle(R.string.download_cellular_title)
             .setMessage(getString(R.string.download_cellular_message) + "\n\n$size")
-            .setPositiveButton(R.string.download_continue) { _, _ -> onContinue() }
+            .setPositiveButton(R.string.download_continue) { _, _ -> onContinue(false) }
+            .setNeutralButton(R.string.download_wait_wifi) { _, _ -> onContinue(true) }
             .setNegativeButton(R.string.download_cancel) { _, _ -> finish() }
             .setOnCancelListener { finish() }
             .show()
@@ -564,34 +402,8 @@ class DownloadVideoActivity : MainActivity() {
 
     private fun isMetered(): Boolean {
         val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
-            !caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-    }
-
-    private fun formatSize(bytes: Long?): String {
-        if (bytes == null || bytes <= 0) return getString(R.string.download_size_unknown)
-        val mb = bytes / (1024.0 * 1024.0)
-        if (mb >= 1024) return String.format(Locale.US, "%.2f GB", mb / 1024.0)
-        return String.format(Locale.US, "%.1f MB", mb)
-    }
-
-    /** System locale list as BCP-47 tags + primary codes (e.g. en-US, en). */
-    private fun preferredAudioLanguages(): List<String> {
-        val locales = ConfigurationCompat.getLocales(resources.configuration)
-        val out = linkedSetOf<String>()
-        for (i in 0 until locales.size()) {
-            val loc = locales[i] ?: continue
-            out.add(loc.toLanguageTag())
-            loc.language.takeIf { it.isNotBlank() }?.let { out.add(it) }
-        }
-        if (out.isEmpty()) {
-            val fallback = Locale.getDefault()
-            out.add(fallback.toLanguageTag())
-            out.add(fallback.language)
-        }
-        return out.toList()
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
+        return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
     override fun onDestroy() {
@@ -602,5 +414,26 @@ class DownloadVideoActivity : MainActivity() {
     companion object {
         private const val TAG = "DownloadVideo"
         private const val REQ_NOTIF = 1001
+        private const val REQ_CHALLENGE = 1002
+        private const val PREFS = "download_prefs"
+        private const val KEY_LAST_PRESET = "last_preset"
+        private const val KEY_TRANSCODE = "transcode"
+        private const val KEY_KEEP_ORIGINALS = "keep_originals"
+        private const val KEY_TIMESTAMP = "timestamp_proof"
+        private val VIDEO_PRESETS = listOf(Preset.SHARE, Preset.HD, Preset.ARCHIVE)
+
+        private fun titleFor(preset: Preset): Int = when (preset) {
+            Preset.SHARE, Preset.SHARE_COMPAT -> R.string.download_preset_share
+            Preset.HD -> R.string.download_preset_hd
+            Preset.ARCHIVE -> R.string.download_preset_archive
+            Preset.AUDIO -> R.string.download_audio_only
+        }
+
+        private fun descriptionFor(preset: Preset): Int = when (preset) {
+            Preset.SHARE, Preset.SHARE_COMPAT -> R.string.download_preset_share_desc
+            Preset.HD -> R.string.download_preset_hd_desc
+            Preset.ARCHIVE -> R.string.download_preset_archive_desc
+            Preset.AUDIO -> R.string.download_audio_only
+        }
     }
 }

@@ -111,6 +111,19 @@
             android:paddingTop="4dp">
 
             <Button
+                android:id="@+id/history_more"
+                style="?android:attr/borderlessButtonStyle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="@string/download_more"
+                android:textAllCaps="false" />
+
+            <View
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:layout_weight="1" />
+
+            <Button
                 android:id="@+id/history_clear"
                 style="?android:attr/borderlessButtonStyle"
                 android:layout_width="wrap_content"

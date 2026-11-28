@@ -9,16 +9,22 @@ import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Embeds archivist metadata into a muxed MP4 using iTunes/QuickTime tags
- * (`©nam`, `©des`, `©cmt`, `©ART`, `covr`, …) so players like VLC show them.
+ * Embeds archivist metadata into an MP4 using iTunes/QuickTime tags (`©nam`, `©des`,
+ * `©cmt`, `©ART`, `covr`, …) plus Nero chapters (`chpl`), so players like VLC and mpv show
+ * them. Sidecar files are still published separately; this is an extra in-file copy for the
+ * merge path where ffmpeg would normally have done EmbedThumbnail / Metadata / Chapters.
  *
- * Sidecar files are still published separately; this is an extra in-file copy for
- * the merge path where ffmpeg would normally have done [EmbedThumbnail]/Metadata].
+ * The tags are prepared before muxing ([prepare]) so StreamRemuxer can reserve exactly
+ * enough padding, then written in place by [Mp4MoovEditor] without copying the file.
  */
 object ArchiveMediaEmbedder {
+
+    /** A ready-to-write `udta` box and the fields it carries. */
+    class Tags(val udta: ByteArray, val embedded: List<String>)
 
     data class Result(
         val file: File,
@@ -27,31 +33,17 @@ object ArchiveMediaEmbedder {
     )
 
     /**
-     * @param media merged MP4 to tag in place (rewritten via a sibling temp file)
      * @param sidecars yt-dlp description / thumbnail / info.json next to the streams
      * @param titleFallback download title when info.json is missing
-     * @param provenance probe/download provenance (uploader, webpage_url, …)
+     * @param provenance resolve() provenance (uploader, webpage_url, chapters, …)
      */
-    fun embed(
-        media: File,
+    fun prepare(
         sidecars: List<DownloadSidecar>,
         titleFallback: String? = null,
         provenance: JSONObject? = null,
-    ): Result {
-        if (!media.isFile || media.length() < 32L) {
-            return Result(media, emptyList(), listOf("Skip embed: media missing or empty"))
-        }
-        val lower = media.name.lowercase()
-        if (!lower.endsWith(".mp4") && !lower.endsWith(".m4a") && !lower.endsWith(".m4v")) {
-            return Result(media, emptyList(), listOf("Skip embed: not an MP4 container"))
-        }
-
+    ): Tags? {
         val info = sidecars.firstOrNull { it.kind == "infojson" }?.let { readJson(File(it.path)) }
-        val title = firstNonBlank(
-            info?.optString("title"),
-            provenance?.optString("title"),
-            titleFallback,
-        )
+        val title = firstNonBlank(info?.optString("title"), provenance?.optString("title"), titleFallback)
         val description = firstNonBlank(
             readTextSidecar(sidecars, "description"),
             info?.optString("description"),
@@ -63,8 +55,10 @@ object ArchiveMediaEmbedder {
         )
         val album = firstNonBlank(info?.optString("extractor_key"), provenance?.optString("extractor"))
         val date = firstNonBlank(info?.optString("upload_date"), provenance?.optString("upload_date"))
-        val comment = buildComment(description, webpageUrl(info, provenance), info?.optString("id"))
+        val url = firstNonBlank(info?.optString("webpage_url"), provenance?.optString("webpage_url"))
+        val comment = buildComment(description, url, info?.optString("id"))
         val coverJpeg = loadCoverJpeg(sidecars)
+        val chapters = parseChapters(info?.optJSONArray("chapters") ?: provenance?.optJSONArray("chapters"))
 
         val atoms = buildList {
             title?.let { add(textAtom(apple("nam"), it)) }
@@ -75,58 +69,104 @@ object ArchiveMediaEmbedder {
                 add(textAtom("desc".toAsciiType(), it))
             }
             comment?.let { add(textAtom(apple("cmt"), it)) }
-            date?.let { add(textAtom(apple("day"), formatUploadDate(date))) }
-            webpageUrl(info, provenance)?.let { add(textAtom(apple("lyr"), it)) }
+            date?.let { add(textAtom(apple("day"), formatUploadDate(it))) }
+            url?.let { add(textAtom(apple("lyr"), it)) }
             coverJpeg?.let { add(covrAtom(it)) }
         }
+        if (atoms.isEmpty() && chapters.isEmpty()) return null
 
-        if (atoms.isEmpty()) {
-            return Result(media, emptyList(), listOf("Skip embed: no metadata available"))
+        val embedded = buildList {
+            if (title != null) add("title")
+            if (artist != null) add("artist")
+            if (description != null) add("description")
+            if (comment != null) add("comment")
+            if (date != null) add("date")
+            if (coverJpeg != null) add("thumbnail")
+            if (url != null) add("url")
+            if (chapters.isNotEmpty()) add("chapters")
         }
+        return Tags(buildUdta(atoms, chapters), embedded)
+    }
 
+    /**
+     * Applies tags, HDR static metadata and audio-track grouping to a muxed MP4 in place.
+     * Any of them may be absent; a failure leaves the file as it was and is reported in notes.
+     */
+    fun finalizeContainer(
+        media: File,
+        tags: Tags?,
+        hdr: Mp4MoovEditor.HdrStaticInfo? = null,
+        audioTracks: Int = 1,
+    ): Result {
+        if (!media.isFile || media.length() < 32L) {
+            return Result(media, emptyList(), listOf("Skip embed: media missing or empty"))
+        }
+        val lower = media.name.lowercase()
+        if (!lower.endsWith(".mp4") && !lower.endsWith(".m4a") && !lower.endsWith(".m4v")) {
+            return Result(media, emptyList(), listOf("Skip embed: not an MP4 container"))
+        }
+        val edits = Mp4MoovEditor.Edits(udta = tags?.udta, hdr = hdr, groupAudioTracks = audioTracks > 1)
+        if (edits.isEmpty) return Result(media, emptyList(), listOf("Skip embed: no metadata available"))
         return try {
-            val tagged = File(media.parentFile, media.nameWithoutExtension + ".tagged.mp4")
-            writeWithUdta(media, tagged, atoms)
-            if (!tagged.isFile || tagged.length() < media.length() / 2) {
-                tagged.delete()
-                error("Tagged output looked truncated")
+            when (val outcome = Mp4MoovEditor.apply(media, edits)) {
+                is Mp4MoovEditor.Outcome.Written -> {
+                    val embedded = buildList {
+                        if ("udta" in outcome.applied) addAll(tags?.embedded.orEmpty())
+                        if (outcome.applied.any { it in HDR_BOXES }) add("hdr static metadata")
+                        if ("audio alternate group" in outcome.applied) add("audio track group")
+                    }
+                    Result(media, embedded, listOf("Embedded ${embedded.joinToString(", ")} into MP4"))
+                }
+                is Mp4MoovEditor.Outcome.Skipped ->
+                    Result(media, emptyList(), listOf("Skip embed: ${outcome.reason}"))
             }
-            if (!media.delete() || !tagged.renameTo(media)) {
-                // Fall back to copying over the original path.
-                tagged.copyTo(media, overwrite = true)
-                tagged.delete()
-            }
-            val embedded = buildList {
-                if (title != null) add("title")
-                if (artist != null) add("artist")
-                if (description != null) add("description")
-                if (comment != null) add("comment")
-                if (date != null) add("date")
-                if (coverJpeg != null) add("thumbnail")
-                if (webpageUrl(info, provenance) != null) add("url")
-            }
-            Result(
-                file = media,
-                embedded = embedded,
-                notes = listOf("Embedded ${embedded.joinToString(", ")} into MP4"),
-            )
         } catch (t: Throwable) {
             Log.w(TAG, "MP4 metadata embed failed", t)
             Result(media, emptyList(), listOf("Could not embed metadata into MP4 (${t.message})"))
         }
     }
 
+    /** prepare() + finalizeContainer() for a file that is already muxed. */
+    fun embed(
+        media: File,
+        sidecars: List<DownloadSidecar>,
+        titleFallback: String? = null,
+        provenance: JSONObject? = null,
+    ): Result {
+        val tags = prepare(sidecars, titleFallback, provenance)
+            ?: return Result(media, emptyList(), listOf("Skip embed: no metadata available"))
+        return finalizeContainer(media, tags)
+    }
+
+    internal fun moovFollowsMdat(file: File): Boolean = runCatching {
+        RandomAccessFile(file, "r").use { raf ->
+            val types = Mp4MoovEditor.readTopLevel(raf).map { it.type }
+            val moov = types.indexOf("moov")
+            val mdat = types.indexOf("mdat")
+            moov >= 0 && mdat >= 0 && moov > mdat
+        }
+    }.getOrDefault(false)
+
+    internal data class Chapter(val startSeconds: Double, val title: String)
+
+    internal fun parseChapters(arr: JSONArray?): List<Chapter> {
+        if (arr == null) return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val start = o.optDouble("start_time", Double.NaN).takeIf { !it.isNaN() && it >= 0 }
+                ?: return@mapNotNull null
+            Chapter(start, o.optString("title").takeIf { it.isNotBlank() && it != "null" } ?: "Chapter ${i + 1}")
+        }.sortedBy { it.startSeconds }.take(MAX_CHAPTERS)
+    }
+
     private fun buildComment(description: String?, url: String?, id: String?): String? {
         val parts = listOfNotNull(
             description?.take(1_500),
             url?.let { "Source: $it" },
-            id?.let { "id=$it" },
+            id?.takeIf { it.isNotBlank() && it != "null" }?.let { "id=$it" },
         )
         return parts.takeIf { it.isNotEmpty() }?.joinToString("\n\n")
     }
-
-    private fun webpageUrl(info: JSONObject?, provenance: JSONObject?): String? =
-        firstNonBlank(info?.optString("webpage_url"), provenance?.optString("webpage_url"))
 
     private fun formatUploadDate(raw: String): String {
         // yt-dlp uses YYYYMMDD; iTunes prefers YYYY-MM-DD.
@@ -173,7 +213,7 @@ object ArchiveMediaEmbedder {
     private fun firstNonBlank(vararg values: String?): String? =
         values.mapNotNull { it?.trim()?.takeIf { s -> s.isNotEmpty() && s != "null" } }.firstOrNull()
 
-    // region MP4 box helpers
+    // region MP4 box builders
 
     private fun textAtom(type: ByteArray, text: String): ByteArray {
         require(type.size == 4) { "MP4 type must be 4 bytes" }
@@ -204,6 +244,31 @@ object ArchiveMediaEmbedder {
         return data.array()
     }
 
+    /** Nero chapter list: version 1, start times in 100 ns units, titles up to 255 bytes. */
+    internal fun chplBox(chapters: List<Chapter>): ByteArray {
+        val body = ByteArrayOutputStream()
+        body.write(byteArrayOf(1, 0, 0, 0)) // version 1, flags 0
+        body.write(ByteArray(4)) // reserved
+        body.write(chapters.size)
+        for (c in chapters) {
+            body.write(ByteBuffer.allocate(8).putLong(Math.round(c.startSeconds * 10_000_000)).array())
+            val title = utf8Prefix(c.title, 255)
+            body.write(title.size)
+            body.write(title)
+        }
+        return box("chpl", body.toByteArray())
+    }
+
+    private fun utf8Prefix(text: String, maxBytes: Int): ByteArray {
+        var end = text.length
+        while (true) {
+            val bytes = text.substring(0, end).toByteArray(StandardCharsets.UTF_8)
+            if (bytes.size <= maxBytes) return bytes
+            end--
+            if (end > 0 && Character.isLowSurrogate(text[end])) end--
+        }
+    }
+
     private fun box(type: String, content: ByteArray): ByteArray {
         val buf = ByteBuffer.allocate(8 + content.size).order(ByteOrder.BIG_ENDIAN)
         buf.putInt(8 + content.size)
@@ -224,130 +289,27 @@ object ArchiveMediaEmbedder {
         return b
     }
 
-    private fun buildUdta(atoms: List<ByteArray>): ByteArray {
-        val ilstContent = atoms.fold(ByteArray(0)) { acc, a -> acc + a }
-        val ilst = box("ilst", ilstContent)
-        // QuickTime meta: 4-byte version/flags then hdlr + ilst
-        val hdlrBody = ByteBuffer.allocate(25).order(ByteOrder.BIG_ENDIAN).apply {
-            putInt(0) // version/flags
-            putInt(0) // pre_defined
-            put("mdir".toByteArray(StandardCharsets.US_ASCII))
-            putInt(0); putInt(0); putInt(0) // reserved
-            put(0) // name
-        }.array()
-        val hdlr = box("hdlr", hdlrBody)
-        val metaBody = ByteBuffer.allocate(4 + hdlr.size + ilst.size).order(ByteOrder.BIG_ENDIAN)
-        metaBody.putInt(0) // version/flags
-        metaBody.put(hdlr)
-        metaBody.put(ilst)
-        val meta = box("meta", metaBody.array())
-        return box("udta", meta)
-    }
-
-    /**
-     * Copy [src] to [dst], replacing or appending a `udta` inside `moov`.
-     * Handles 32-bit box sizes only (fine for phone downloads).
-     */
-    private fun writeWithUdta(src: File, dst: File, atoms: List<ByteArray>) {
-        val udta = buildUdta(atoms)
-        RandomAccessFile(src, "r").use { input ->
-            val top = readTopLevelBoxes(input)
-            val moov = top.firstOrNull { it.type == "moov" }
-                ?: error("No moov box in ${src.name}")
-            val moovBytes = ByteArray(moov.contentSize).also {
-                input.seek(moov.contentOffset)
-                input.readFully(it)
-            }
-            val newMoovContent = injectUdta(moovBytes, udta)
-            val newMoov = box("moov", newMoovContent)
-
-            dst.parentFile?.mkdirs()
-            if (dst.exists()) dst.delete()
-            RandomAccessFile(dst, "rw").use { output ->
-                for (b in top) {
-                    if (b.type == "moov") {
-                        output.write(newMoov)
-                    } else {
-                        copyBox(input, output, b)
-                    }
-                }
-            }
+    private fun buildUdta(atoms: List<ByteArray>, chapters: List<Chapter>): ByteArray {
+        val children = ByteArrayOutputStream()
+        if (atoms.isNotEmpty()) {
+            val ilst = box("ilst", atoms.fold(ByteArray(0)) { acc, a -> acc + a })
+            // QuickTime meta: 4-byte version/flags then hdlr + ilst
+            val hdlrBody = ByteBuffer.allocate(25).order(ByteOrder.BIG_ENDIAN).apply {
+                putInt(0) // version/flags
+                putInt(0) // pre_defined
+                put("mdir".toByteArray(StandardCharsets.US_ASCII))
+                putInt(0); putInt(0); putInt(0) // reserved
+                put(0) // name
+            }.array()
+            val hdlr = box("hdlr", hdlrBody)
+            val metaBody = ByteBuffer.allocate(4 + hdlr.size + ilst.size).order(ByteOrder.BIG_ENDIAN)
+            metaBody.putInt(0) // version/flags
+            metaBody.put(hdlr)
+            metaBody.put(ilst)
+            children.write(box("meta", metaBody.array()))
         }
-    }
-
-    private data class TopBox(val type: String, val headerOffset: Long, val contentOffset: Long, val contentSize: Int)
-
-    private fun readTopLevelBoxes(raf: RandomAccessFile): List<TopBox> {
-        val out = mutableListOf<TopBox>()
-        var offset = 0L
-        val length = raf.length()
-        while (offset + 8 <= length) {
-            raf.seek(offset)
-            val size32 = raf.readInt().toLong() and 0xffffffffL
-            val typeBytes = ByteArray(4).also { raf.readFully(it) }
-            val type = String(typeBytes, StandardCharsets.US_ASCII)
-            val (headerSize, boxSize) = when {
-                size32 == 1L -> {
-                    val large = raf.readLong()
-                    16 to large
-                }
-                size32 == 0L -> 8 to (length - offset)
-                else -> 8 to size32
-            }
-            if (boxSize < headerSize || offset + boxSize > length) break
-            out.add(
-                TopBox(
-                    type = type,
-                    headerOffset = offset,
-                    contentOffset = offset + headerSize,
-                    contentSize = (boxSize - headerSize).toInt(),
-                ),
-            )
-            offset += boxSize
-        }
-        return out
-    }
-
-    private fun copyBox(input: RandomAccessFile, output: RandomAccessFile, box: TopBox) {
-        input.seek(box.headerOffset)
-        val total = (box.contentOffset - box.headerOffset).toInt() + box.contentSize
-        val buf = ByteArray(minOf(64 * 1024, total))
-        var left = total
-        while (left > 0) {
-            val n = input.read(buf, 0, minOf(buf.size, left))
-            if (n <= 0) break
-            output.write(buf, 0, n)
-            left -= n
-        }
-    }
-
-    /** Replace existing udta in moov bytes, or append one. */
-    private fun injectUdta(moovContent: ByteArray, udta: ByteArray): ByteArray {
-        var offset = 0
-        val children = mutableListOf<ByteArray>()
-        var replaced = false
-        while (offset + 8 <= moovContent.size) {
-            val size = ByteBuffer.wrap(moovContent, offset, 4).order(ByteOrder.BIG_ENDIAN).int
-            if (size < 8 || offset + size > moovContent.size) break
-            val type = String(moovContent, offset + 4, 4, StandardCharsets.US_ASCII)
-            val slice = moovContent.copyOfRange(offset, offset + size)
-            if (type == "udta") {
-                children.add(udta)
-                replaced = true
-            } else {
-                children.add(slice)
-            }
-            offset += size
-        }
-        if (!replaced) children.add(udta)
-        val total = children.sumOf { it.size }
-        val out = ByteArray(total)
-        var at = 0
-        for (c in children) {
-            System.arraycopy(c, 0, out, at, c.size)
-            at += c.size
-        }
-        return out
+        if (chapters.isNotEmpty()) children.write(chplBox(chapters))
+        return box("udta", children.toByteArray())
     }
 
     // endregion
@@ -355,4 +317,6 @@ object ArchiveMediaEmbedder {
     private const val TAG = "ArchiveMediaEmbedder"
     private const val MAX_DESCRIPTION_CHARS = 8_000
     private const val MAX_COVER_BYTES = 2_500_000
+    private const val MAX_CHAPTERS = 255
+    private val HDR_BOXES = setOf("mdcv", "clli", "SmDm", "CoLL")
 }

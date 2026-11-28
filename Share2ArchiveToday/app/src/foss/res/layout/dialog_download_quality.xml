@@ -8,85 +8,78 @@
         android:layout_height="wrap_content"
         android:orientation="vertical"
         android:paddingHorizontal="20dp"
-        android:paddingTop="8dp"
+        android:paddingTop="4dp"
         android:paddingBottom="4dp">
 
-        <ListView
-            android:id="@+id/quality_list"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:choiceMode="singleChoice"
-            android:divider="@null"
-            android:dividerHeight="0dp"
-            android:minHeight="48dp" />
-
-        <View
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:layout_marginTop="8dp"
-            android:layout_marginBottom="12dp"
-            android:background="#1F000000" />
-
-        <CheckBox
-            android:id="@+id/quality_max_quality"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:checked="false"
-            android:text="@string/download_max_quality"
-            android:textSize="14sp" />
+        <TextView
+            android:id="@+id/quality_js_notice"
+            style="@style/DownloadNotice"
+            android:text="@string/download_js_unavailable"
+            android:visibility="gone" />
 
         <TextView
-            android:id="@+id/quality_max_quality_hint"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="32dp"
-            android:layout_marginTop="2dp"
-            android:lineSpacingExtra="2dp"
-            android:text="@string/download_max_quality_hint"
-            android:textColor="#99000000"
-            android:textSize="12sp" />
+            android:id="@+id/quality_generic_notice"
+            style="@style/DownloadNotice"
+            android:text="@string/download_generic_notice"
+            android:visibility="gone" />
 
-        <CheckBox
-            android:id="@+id/quality_archive_meta"
+        <!-- One card per preset, added in code (only presets yt-dlp could satisfy). -->
+        <LinearLayout
+            android:id="@+id/quality_presets"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
-            android:checked="false"
-            android:text="@string/download_archive_meta"
-            android:textSize="14sp" />
+            android:orientation="vertical" />
+
+        <!-- Share -->
+        <CheckBox
+            android:id="@+id/quality_compat"
+            style="@style/DownloadOption"
+            android:text="@string/download_compat" />
 
         <TextView
-            android:id="@+id/quality_archive_meta_hint"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="32dp"
-            android:layout_marginTop="2dp"
-            android:lineSpacingExtra="2dp"
-            android:text="@string/download_archive_meta_hint"
-            android:textColor="#99000000"
-            android:textSize="12sp" />
+            android:id="@+id/quality_compat_hint"
+            style="@style/DownloadOptionHint"
+            android:text="@string/download_compat_hint" />
 
+        <!-- Share / 1080p, when only H.264 is offered and a hardware encoder exists -->
+        <CheckBox
+            android:id="@+id/quality_transcode"
+            style="@style/DownloadOption" />
+
+        <TextView
+            android:id="@+id/quality_transcode_hint"
+            style="@style/DownloadOptionHint"
+            android:text="@string/download_transcode_hint" />
+
+        <!-- Archive -->
         <CheckBox
             android:id="@+id/quality_include_comments"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="24dp"
-            android:layout_marginTop="8dp"
-            android:checked="false"
-            android:enabled="false"
-            android:text="@string/download_include_comments"
-            android:textSize="14sp" />
+            style="@style/DownloadOption"
+            android:text="@string/download_include_comments" />
 
         <TextView
             android:id="@+id/quality_include_comments_hint"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginStart="56dp"
-            android:layout_marginTop="2dp"
-            android:layout_marginBottom="4dp"
-            android:lineSpacingExtra="2dp"
-            android:text="@string/download_include_comments_hint"
-            android:textColor="#99000000"
-            android:textSize="12sp" />
+            style="@style/DownloadOptionHint"
+            android:text="@string/download_include_comments_hint" />
+
+        <CheckBox
+            android:id="@+id/quality_keep_originals"
+            style="@style/DownloadOption"
+            android:text="@string/download_keep_originals" />
+
+        <TextView
+            android:id="@+id/quality_keep_originals_hint"
+            style="@style/DownloadOptionHint"
+            android:text="@string/download_keep_originals_hint" />
+
+        <CheckBox
+            android:id="@+id/quality_timestamp"
+            style="@style/DownloadOption"
+            android:text="@string/download_timestamp" />
+
+        <TextView
+            android:id="@+id/quality_timestamp_hint"
+            style="@style/DownloadOptionHint"
+            android:text="@string/download_timestamp_hint" />
     </LinearLayout>
 </ScrollView>

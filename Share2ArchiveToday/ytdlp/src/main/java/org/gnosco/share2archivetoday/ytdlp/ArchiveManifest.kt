@@ -19,13 +19,15 @@ import org.json.JSONObject
  */
 object ArchiveManifest {
 
-    const val SCHEMA = "share2archive/download-manifest/1"
+    const val SCHEMA = "share2archive/download-manifest/2"
     const val FILE_SUFFIX = ".manifest.json"
 
+    /** @param sha256 when already known (computed while publishing), avoids re-reading [file]. */
     data class Artifact(
         val displayName: String,
         val file: File,
         val kind: String,
+        val sha256: String? = null,
     )
 
     data class Capture(
@@ -44,6 +46,21 @@ object ArchiveManifest {
          */
         val pageArchiveUrl: String? = null,
         val notes: List<String> = emptyList(),
+        /** Set when the video was re-encoded on device (Share/1080p only, never Archive). */
+        val transcode: Transcode? = null,
+        /** In-place moov edits: tags, chapters, HDR boxes, audio track grouping. */
+        val containerEdits: List<String> = emptyList(),
+        /** True when RFC 3161 / OpenTimestamps proofs of this manifest were requested. */
+        val timestampProofRequested: Boolean = false,
+    )
+
+    data class Transcode(
+        val sourceCodec: String?,
+        val targetMime: String,
+        val encoder: String,
+        val targetBitrate: Int,
+        val sourceBytes: Long,
+        val outputBytes: Long,
     )
 
     fun build(
@@ -73,22 +90,52 @@ object ArchiveManifest {
             "processing",
             JSONObject().apply {
                 val remuxed = capture.remuxTool != null
+                val transcode = capture.transcode
                 put("remuxed_on_device", remuxed)
                 put("remux_tool", capture.remuxTool ?: JSONObject.NULL)
                 put("remux_operation", capture.remuxOperation ?: JSONObject.NULL)
-                put("transcoded", false)
+                put("transcoded", transcode != null)
+                if (transcode != null) {
+                    put(
+                        "transcode",
+                        JSONObject()
+                            .put("source_codec", transcode.sourceCodec ?: JSONObject.NULL)
+                            .put("target_mime", transcode.targetMime)
+                            .put("encoder", transcode.encoder)
+                            .put("target_bitrate", transcode.targetBitrate)
+                            .put("source_bytes", transcode.sourceBytes)
+                            .put("output_bytes", transcode.outputBytes),
+                    )
+                }
+                put("container_edits", JSONArray(capture.containerEdits))
                 put(
                     "integrity_note",
-                    if (remuxed) {
-                        "Streams were copied into a new container on device. " +
-                            "Elementary stream data is unchanged, but the file is not " +
-                            "byte-identical to the origin stream."
-                    } else {
-                        "Saved as delivered by the origin server; no on-device rewriting."
+                    when {
+                        transcode != null ->
+                            "The video was re-encoded on device to save space; it is a lossy " +
+                                "copy. source.streams lists the SHA-256 of what the origin sent."
+                        remuxed ->
+                            "Streams were copied into a new container on device. " +
+                                "Elementary stream data is unchanged, but the file is not " +
+                                "byte-identical to the origin stream. source.streams lists the " +
+                                "SHA-256 of each stream as received."
+                        capture.containerEdits.isNotEmpty() ->
+                            "Saved as delivered, then metadata was written into the moov box in " +
+                                "place; media data is unchanged. source.streams lists the SHA-256 " +
+                                "as received."
+                        else -> "Saved as delivered by the origin server; no on-device rewriting."
                     },
                 )
             },
         )
+        if (capture.timestampProofRequested) {
+            root.put(
+                "timestamp_proofs",
+                "This manifest's SHA-256 was submitted for an RFC 3161 time-stamp (<name>.tsr) and " +
+                    "an OpenTimestamps proof (<name>.ots), saved beside it. They cannot be listed " +
+                    "here: they prove this exact file.",
+            )
+        }
 
         if (capture.notes.isNotEmpty()) {
             root.put("notes", JSONArray(capture.notes))
@@ -104,7 +151,7 @@ object ArchiveManifest {
                     put("name", artifact.displayName)
                     put("kind", artifact.kind)
                     put("bytes", artifact.file.length())
-                    put("sha256", sha256(artifact.file) ?: JSONObject.NULL)
+                    put("sha256", artifact.sha256 ?: sha256(artifact.file) ?: JSONObject.NULL)
                 },
             )
         }

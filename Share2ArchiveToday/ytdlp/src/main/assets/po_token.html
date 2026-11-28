@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"></head>
+<body>
+<script>
+// BotGuard host for PoTokenMinter.kt. Ported from bgutils-js (MIT) and NewPipe's
+// PoTokenWebView: load YouTube's BotGuard VM, take an attestation snapshot, and mint
+// PO tokens from the integrity token YouTube returns for it.
+
+function base64ToU8(b64) {
+  var s = b64.replace(/-/g, '+').replace(/_/g, '/').replace(/\./g, '=');
+  while (s.length % 4) s += '=';
+  var bin = atob(s);
+  var out = new Uint8Array(bin.length);
+  for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function u8ToBase64Url(u8) {
+  var s = '';
+  for (var i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+class BotGuardClient {
+  constructor(options) {
+    this.vm = options.globalObj[options.globalName];
+    this.program = options.program;
+    this.vmFunctions = {};
+  }
+
+  static async create(options) {
+    return await new BotGuardClient(options).load();
+  }
+
+  async load() {
+    if (!this.vm) throw new Error('[BotGuardClient]: VM not found in the global object');
+    if (!this.vm.a) throw new Error('[BotGuardClient]: Could not load program');
+    const vmFunctionsCallback = (asyncSnapshotFunction, shutdownFunction, passEventFunction, checkCameraFunction) => {
+      this.vmFunctions = { asyncSnapshotFunction, shutdownFunction, passEventFunction, checkCameraFunction };
+    };
+    await this.vm.a(this.program, vmFunctionsCallback, true, undefined, function () {}, [[], []])[0];
+    // The VM hands its functions over asynchronously; yield until it has.
+    for (let i = 0; i < 10000 && !this.vmFunctions.asyncSnapshotFunction; ++i) {
+      await new Promise(function (resolve) { setTimeout(resolve, 1); });
+    }
+    return this;
+  }
+
+  snapshot(args) {
+    return new Promise((resolve, reject) => {
+      if (!this.vmFunctions.asyncSnapshotFunction) {
+        return reject(new Error('[BotGuardClient]: Async snapshot function not found'));
+      }
+      this.vmFunctions.asyncSnapshotFunction(function (response) { resolve(response); }, [
+        args.contentBinding, args.signedTimestamp, args.webPoSignalOutput, args.skipPrivacyBuffer,
+      ]);
+    });
+  }
+}
+
+async function runBotGuard(challenge) {
+  if (!window.__s2aInterpreter) throw new Error('Could not load VM');
+  new Function(window.__s2aInterpreter)();
+  const botguard = await BotGuardClient.create({
+    globalName: challenge.globalName,
+    globalObj: globalThis,
+    program: challenge.program,
+  });
+  window.__s2aWebPoSignalOutput = [];
+  return await botguard.snapshot({ webPoSignalOutput: window.__s2aWebPoSignalOutput });
+}
+
+async function obtainPoToken(integrityToken, identifier) {
+  const getMinter = window.__s2aWebPoSignalOutput && window.__s2aWebPoSignalOutput[0];
+  if (!getMinter) throw new Error('PMD:Undefined');
+  const mintCallback = await getMinter(base64ToU8(integrityToken));
+  if (!(mintCallback instanceof Function)) throw new Error('APF:Failed');
+  const result = await mintCallback(new TextEncoder().encode(identifier));
+  if (!result) throw new Error('YNJ:Undefined');
+  if (!(result instanceof Uint8Array)) throw new Error('ODM:Invalid');
+  return u8ToBase64Url(result);
+}
+</script>
+</body>
+</html>

@@ -15,6 +15,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.Button
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
@@ -22,8 +23,14 @@ import android.widget.Toast
 import java.util.Locale
 import org.gnosco.share2archivetoday.R
 import org.gnosco.share2archivetoday.download.OpenDownloadedMedia
+import org.gnosco.share2archivetoday.download.OpenArchiveBundle
+import org.gnosco.share2archivetoday.download.history.ArchiveBundleStore
 import org.gnosco.share2archivetoday.download.history.DownloadHistoryStore
 import org.gnosco.share2archivetoday.download.history.HistoryEntry
+import org.gnosco.share2archivetoday.ytdlp.DownloadsPublisher
+import org.gnosco.share2archivetoday.ytdlp.SiteSessions
+import org.gnosco.share2archivetoday.ytdlp.YtDlpBridge
+import org.gnosco.share2archivetoday.ytdlp.YtDlpUpdater
 
 /**
  * Floating history panel — opened from notifications or the share sheet.
@@ -36,6 +43,7 @@ import org.gnosco.share2archivetoday.download.history.HistoryEntry
 class DownloadHistoryActivity : Activity() {
 
     private lateinit var store: DownloadHistoryStore
+    private lateinit var archiveBundles: ArchiveBundleStore
     private lateinit var listView: ListView
     private lateinit var subtitle: TextView
     private lateinit var swipeHint: TextView
@@ -51,6 +59,7 @@ class DownloadHistoryActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = DownloadHistoryStore(this)
+        archiveBundles = ArchiveBundleStore(this)
         setContentView(R.layout.activity_download_history)
 
         subtitle = findViewById(R.id.history_subtitle)
@@ -60,8 +69,12 @@ class DownloadHistoryActivity : Activity() {
         emptyView = findViewById(R.id.history_empty)
         undoBar = findViewById(R.id.history_undo_bar)
         findViewById<Button>(R.id.history_close).setOnClickListener { finish() }
+        findViewById<Button>(R.id.history_more).setOnClickListener { showMoreMenu() }
         findViewById<Button>(R.id.history_undo).setOnClickListener { undoDelete() }
         clearButton.setOnClickListener { confirmClear() }
+
+        // A delete whose undo window ended while the panel was closed (or the process died).
+        store.expiredPendingDeletes(UNDO_MS).forEach(::finalizeDelete)
 
         listView.adapter = HistoryAdapter()
         swipeController = HistorySwipeController(
@@ -94,7 +107,8 @@ class DownloadHistoryActivity : Activity() {
     }
 
     override fun onDestroy() {
-        undoHideRunnable?.let(mainHandler::removeCallbacks)
+        // Leaving the panel ends the undo window; finish the delete rather than dropping it.
+        finalizePendingUndo()
         super.onDestroy()
     }
 
@@ -113,42 +127,111 @@ class DownloadHistoryActivity : Activity() {
     }
 
     private fun deleteEntry(entry: HistoryEntry, offerUndo: Boolean) {
-        store.remove(entry.id)
+        val hasMeta = entry.hasArchiveBundle || archiveBundles.exists(entry.id)
+        if (hasMeta) {
+            confirmDeleteWithArchiveMetadata(entry)
+            return
+        }
         if (offerUndo) {
+            store.markPendingDelete(entry.id)
             showUndo(entry)
         } else {
-            hideUndo()
+            finalizePendingUndo()
+            finalizeDelete(entry)
         }
         reload()
     }
 
-    private fun showUndo(entry: HistoryEntry) {
-        undoHideRunnable?.let(mainHandler::removeCallbacks)
-        pendingUndo = entry
-        undoBar.visibility = View.VISIBLE
-        undoHideRunnable = Runnable {
-            pendingUndo = null
-            undoBar.visibility = View.GONE
-        }
-        mainHandler.postDelayed(undoHideRunnable!!, UNDO_MS)
+    /** Removes the files first, then the row, so a crash in between leaves a retryable row. */
+    private fun finalizeDelete(entry: HistoryEntry) {
+        forgetPublishedFiles(entry, mediaOnly = false)
+        store.remove(entry.id, deleteArchiveBundle = true)
     }
 
-    private fun hideUndo() {
+    /**
+     * Archivist metadata lives in app storage until the history row is removed.
+     * Ask whether to move those files into Downloads before forgetting the download
+     * (history + published media).
+     */
+    private fun confirmDeleteWithArchiveMetadata(entry: HistoryEntry) {
+        val artifacts = archiveBundles.listArtifacts(entry.id)
+        AlertDialog.Builder(this)
+            .setTitle(R.string.download_delete_meta_title)
+            .setMessage(
+                getString(R.string.download_delete_meta_message, artifacts.size.coerceAtLeast(1)),
+            )
+            .setPositiveButton(R.string.download_move_meta_to_downloads) { _, _ ->
+                val count = OpenArchiveBundle.exportAllToDownloads(
+                    this,
+                    artifacts.map { it.file },
+                    entry.storageFolder,
+                )
+                store.remove(entry.id, deleteArchiveBundle = true)
+                // Keep the just-exported sidecars; remove video/audio only.
+                forgetPublishedFiles(entry, mediaOnly = true)
+                finalizePendingUndo()
+                Toast.makeText(
+                    this,
+                    if (count > 0) {
+                        getString(R.string.download_meta_moved_and_forgotten, count)
+                    } else {
+                        getString(R.string.download_export_failed)
+                    },
+                    Toast.LENGTH_LONG,
+                ).show()
+                reload()
+            }
+            .setNeutralButton(R.string.download_discard_meta) { _, _ ->
+                store.remove(entry.id, deleteArchiveBundle = true)
+                forgetPublishedFiles(entry, mediaOnly = false)
+                finalizePendingUndo()
+                Toast.makeText(this, R.string.download_history_removed, Toast.LENGTH_SHORT).show()
+                reload()
+            }
+            .setNegativeButton(R.string.download_cancel, null)
+            .show()
+    }
+
+    private fun forgetPublishedFiles(entry: HistoryEntry, mediaOnly: Boolean) {
+        DownloadsPublisher.forgetPublished(
+            this,
+            entry.mediaStoreUri,
+            entry.storageFolder,
+            mediaOnly = mediaOnly,
+        )
+    }
+
+    private fun showUndo(entry: HistoryEntry) {
+        // Only one undo is offered at a time; the previous delete becomes final.
+        finalizePendingUndo()
+        pendingUndo = entry
+        undoBar.visibility = View.VISIBLE
+        val runnable = Runnable { finalizePendingUndo() }
+        undoHideRunnable = runnable
+        mainHandler.postDelayed(runnable, UNDO_MS)
+    }
+
+    private fun finalizePendingUndo() {
         undoHideRunnable?.let(mainHandler::removeCallbacks)
         undoHideRunnable = null
+        val pending = pendingUndo
         pendingUndo = null
-        undoBar.visibility = View.GONE
+        if (::undoBar.isInitialized) undoBar.visibility = View.GONE
+        if (pending != null) finalizeDelete(pending)
     }
 
     private fun undoDelete() {
         val entry = pendingUndo ?: return
-        store.add(entry)
-        hideUndo()
+        undoHideRunnable?.let(mainHandler::removeCallbacks)
+        undoHideRunnable = null
+        pendingUndo = null
+        undoBar.visibility = View.GONE
+        store.clearPendingDelete(entry.id)
         reload()
     }
 
     private fun reload() {
-        entries = store.all()
+        entries = store.visible()
         val hasEntries = entries.isNotEmpty()
         listView.visibility = if (hasEntries) View.VISIBLE else View.GONE
         emptyView.visibility = if (hasEntries) View.GONE else View.VISIBLE
@@ -164,17 +247,62 @@ class DownloadHistoryActivity : Activity() {
     }
 
     private fun confirmClear() {
-        AlertDialog.Builder(this)
+        val snapshot = entries.toList()
+        val withMeta = snapshot.count { it.hasArchiveBundle || archiveBundles.exists(it.id) }
+        val message = if (withMeta > 0) {
+            getString(R.string.download_history_clear_meta_confirm, withMeta)
+        } else {
+            getString(R.string.download_history_clear_confirm)
+        }
+        val builder = AlertDialog.Builder(this)
             .setTitle(R.string.download_history_clear)
-            .setMessage(R.string.download_history_clear_confirm)
-            .setPositiveButton(R.string.download_history_clear) { _, _ ->
-                hideUndo()
-                store.clear()
+            .setMessage(message)
+            .setNegativeButton(R.string.download_cancel, null)
+        if (withMeta > 0) {
+            builder
+                .setPositiveButton(R.string.download_move_meta_to_downloads) { _, _ ->
+                    finalizePendingUndo()
+                    var moved = 0
+                    for (entry in snapshot) {
+                        val artifacts = archiveBundles.listArtifacts(entry.id)
+                        if (artifacts.isNotEmpty()) {
+                            moved += OpenArchiveBundle.exportAllToDownloads(
+                                this,
+                                artifacts.map { it.file },
+                                entry.storageFolder,
+                            )
+                        }
+                        forgetPublishedFiles(entry, mediaOnly = artifacts.isNotEmpty())
+                    }
+                    store.clear(deleteArchiveBundles = true)
+                    Toast.makeText(
+                        this,
+                        getString(R.string.download_history_cleared_meta_moved, moved),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    reload()
+                }
+                .setNeutralButton(R.string.download_discard_meta) { _, _ ->
+                    finalizePendingUndo()
+                    for (entry in snapshot) {
+                        forgetPublishedFiles(entry, mediaOnly = false)
+                    }
+                    store.clear(deleteArchiveBundles = true)
+                    Toast.makeText(this, R.string.download_history_cleared, Toast.LENGTH_SHORT).show()
+                    reload()
+                }
+        } else {
+            builder.setPositiveButton(R.string.download_history_clear) { _, _ ->
+                finalizePendingUndo()
+                for (entry in snapshot) {
+                    forgetPublishedFiles(entry, mediaOnly = false)
+                }
+                store.clear(deleteArchiveBundles = true)
                 Toast.makeText(this, R.string.download_history_cleared, Toast.LENGTH_SHORT).show()
                 reload()
             }
-            .setNegativeButton(R.string.download_cancel, null)
-            .show()
+        }
+        builder.show()
     }
 
     private fun showEntryActions(entry: HistoryEntry) {
@@ -187,6 +315,12 @@ class DownloadHistoryActivity : Activity() {
         if (canOpen) items.add(getString(R.string.download_open))
         items.add(getString(R.string.download_share))
         items.add(getString(R.string.download_archive_page))
+        val metaFiles = archiveBundles.listArtifacts(entry.id)
+        if (metaFiles.isNotEmpty()) {
+            items.add(getString(R.string.download_archive_metadata_count, metaFiles.size))
+        }
+        val botCheck = !entry.success && entry.error == getString(R.string.download_err_bot_check)
+        if (botCheck) items.add(getString(R.string.download_verify_in_browser))
         if (!entry.success && entry.retry != null) {
             items.add(getString(R.string.download_retry))
         }
@@ -204,7 +338,13 @@ class DownloadHistoryActivity : Activity() {
                     getString(R.string.download_open) -> openEntry(entry)
                     getString(R.string.download_share) -> shareEntry(entry, detailText, canOpen)
                     getString(R.string.download_archive_page) -> archivePage(entry)
+                    getString(R.string.download_archive_metadata_count, metaFiles.size) ->
+                        showArchiveMetadataMenu(entry, metaFiles)
                     getString(R.string.download_retry) -> retryEntry(entry)
+                    getString(R.string.download_verify_in_browser) -> {
+                        startActivity(ChallengeActivity.intent(this, entry.url, retryDownloadId = entry.id))
+                        finish()
+                    }
                     getString(R.string.download_again) -> {
                         startActivity(
                             Intent(this, DownloadVideoActivity::class.java).apply {
@@ -227,6 +367,117 @@ class DownloadHistoryActivity : Activity() {
             .show()
     }
 
+    private fun showArchiveMetadataMenu(
+        entry: HistoryEntry,
+        artifacts: List<ArchiveBundleStore.Artifact>,
+    ) {
+        val fileLabels = artifacts.map { artifactLabel(it) }
+        val bulkLabels = listOf(
+            getString(R.string.download_export_all),
+            getString(R.string.download_share_all),
+        )
+        val allLabels = fileLabels + bulkLabels
+        AlertDialog.Builder(this)
+            .setTitle(entry.title)
+            .setItems(allLabels.toTypedArray()) { _, which ->
+                when {
+                    which < artifacts.size ->
+                        showArtifactActions(entry, artifacts[which])
+                    which == artifacts.size ->
+                        exportAllMetadata(entry, artifacts)
+                    else -> OpenArchiveBundle.share(this, artifacts.map { it.file })
+                }
+            }
+            .setNegativeButton(R.string.download_cancel, null)
+            .show()
+    }
+
+    private fun showArtifactActions(
+        entry: HistoryEntry,
+        artifact: ArchiveBundleStore.Artifact,
+    ) {
+        val actions = mutableListOf(
+            getString(R.string.download_open),
+            getString(R.string.download_share),
+            getString(R.string.download_export_to_downloads),
+        )
+        if (artifact.kind in TEXT_KINDS) {
+            actions.add(getString(R.string.download_copy_text))
+        }
+        AlertDialog.Builder(this)
+            .setTitle(artifact.displayName)
+            .setItems(actions.toTypedArray()) { _, which ->
+                when (actions[which]) {
+                    getString(R.string.download_open) ->
+                        OpenArchiveBundle.open(this, artifact.file)
+                    getString(R.string.download_share) ->
+                        OpenArchiveBundle.share(this, listOf(artifact.file))
+                    getString(R.string.download_export_to_downloads) ->
+                        exportMetadataFile(entry, artifact)
+                    getString(R.string.download_copy_text) ->
+                        copyTextFile(artifact.file)
+                }
+            }
+            .setNegativeButton(R.string.download_cancel, null)
+            .show()
+    }
+
+    private fun exportMetadataFile(entry: HistoryEntry, artifact: ArchiveBundleStore.Artifact) {
+        val ok = OpenArchiveBundle.exportToDownloads(
+            this,
+            artifact.file,
+            artifact.displayName,
+            entry.storageFolder,
+        )
+        Toast.makeText(
+            this,
+            if (ok) R.string.download_exported else R.string.download_export_failed,
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private fun exportAllMetadata(
+        entry: HistoryEntry,
+        artifacts: List<ArchiveBundleStore.Artifact>,
+    ) {
+        val count = OpenArchiveBundle.exportAllToDownloads(
+            this,
+            artifacts.map { it.file },
+            entry.storageFolder,
+        )
+        Toast.makeText(
+            this,
+            if (count > 0) getString(R.string.download_exported) + " ($count)"
+            else getString(R.string.download_export_failed),
+            Toast.LENGTH_SHORT,
+        ).show()
+    }
+
+    private fun copyTextFile(file: java.io.File) {
+        val text = runCatching { file.readText() }.getOrNull()
+        if (text.isNullOrBlank()) {
+            Toast.makeText(this, R.string.download_export_failed, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(file.name, text))
+        Toast.makeText(this, R.string.download_text_copied, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun artifactLabel(artifact: ArchiveBundleStore.Artifact): String {
+        val size = formatSize(artifact.file.length())
+        val kind = when (artifact.kind) {
+            "manifest" -> "manifest"
+            "infojson" -> "info.json"
+            "description" -> "description"
+            "subtitle" -> "subtitle"
+            "thumbnail" -> "thumbnail"
+            "log" -> "log"
+            else -> artifact.kind
+        }
+        return "${artifact.displayName} · $kind · $size"
+    }
+
     private fun showEntryDetails(entry: HistoryEntry, detailText: String) {
         AlertDialog.Builder(this)
             .setTitle(entry.title)
@@ -238,6 +489,96 @@ class DownloadHistoryActivity : Activity() {
             }
             .setNegativeButton(R.string.download_err_ok, null)
             .show()
+    }
+
+    /** Site sessions and the yt-dlp version: the closest thing this panel has to settings. */
+    private fun showMoreMenu() {
+        val app = applicationContext
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        actions += getString(R.string.settings_signin_youtube) to {
+            startActivity(ChallengeActivity.intent(this, ChallengeActivity.YOUTUBE_SIGN_IN_URL, ChallengeActivity.MODE_SIGN_IN))
+        }
+        actions += getString(R.string.settings_signin_site) to { promptSignInSite() }
+        if (SiteSessions.hasSession(this)) {
+            actions += getString(R.string.settings_clear_sessions) to {
+                SiteSessions.clear(this)
+                Thread { runCatching { YtDlpBridge.peek()?.refreshSessions() } }.start()
+                Toast.makeText(this, R.string.settings_sessions_cleared, Toast.LENGTH_SHORT).show()
+            }
+        }
+        val bridge = YtDlpBridge.peek()
+        val version = bridge?.version ?: "…"
+        if (YtDlpUpdater.enabled) {
+            actions += getString(R.string.settings_update_ytdlp, version) to { updateYtdlp() }
+        }
+        if (bridge?.updatedVersion != null) {
+            actions += getString(R.string.settings_revert_ytdlp) to {
+                runInBackground(
+                    work = { bridge.revertToBundled(); bridge.version },
+                    done = { v -> getString(R.string.settings_ytdlp_reverted, v) },
+                )
+            }
+        }
+        AlertDialog.Builder(this)
+            .setItems(actions.map { it.first }.toTypedArray()) { _, which -> actions[which].second() }
+            .setNegativeButton(R.string.download_cancel, null)
+            .show()
+    }
+
+    private fun promptSignInSite() {
+        val input = EditText(this).apply {
+            hint = "https://"
+            setSingleLine()
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.settings_signin_site_prompt)
+            .setView(input)
+            .setPositiveButton(R.string.download_continue) { _, _ ->
+                val raw = input.text.toString().trim()
+                if (raw.isNotEmpty()) {
+                    val url = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
+                    startActivity(ChallengeActivity.intent(this, url, ChallengeActivity.MODE_SIGN_IN))
+                }
+            }
+            .setNegativeButton(R.string.download_cancel, null)
+            .show()
+    }
+
+    private fun updateYtdlp() {
+        val app = applicationContext
+        runInBackground(
+            work = {
+                val bridge = YtDlpBridge.get(app)
+                YtDlpUpdater(app, bridge).update()
+            },
+            done = { outcome ->
+                when (outcome) {
+                    is YtDlpUpdater.Outcome.Installed -> getString(R.string.settings_ytdlp_updated, outcome.version)
+                    is YtDlpUpdater.Outcome.UpToDate -> getString(R.string.settings_ytdlp_current, outcome.version)
+                    is YtDlpUpdater.Outcome.Disabled -> getString(R.string.settings_ytdlp_updates_disabled)
+                }
+            },
+        )
+    }
+
+    /** Runs [work] off the main thread behind a progress dialog, then toasts the outcome. */
+    private fun <T> runInBackground(work: () -> T, done: (T) -> String) {
+        val progress = AlertDialog.Builder(this)
+            .setMessage(R.string.settings_working)
+            .setCancelable(false)
+            .show()
+        Thread {
+            val result = runCatching(work)
+            mainHandler.post {
+                runCatching { progress.dismiss() }
+                if (isFinishing || isDestroyed) return@post
+                val message = result.fold(
+                    onSuccess = done,
+                    onFailure = { getString(R.string.settings_ytdlp_update_failed, it.message ?: it.javaClass.simpleName) },
+                )
+                Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+            }
+        }.start()
     }
 
     private fun buildEntrySummary(entry: HistoryEntry, canOpen: Boolean): String =
@@ -304,6 +645,18 @@ class DownloadHistoryActivity : Activity() {
             } else if (!canOpen) {
                 append("\n\n")
                 append(getString(R.string.download_file_missing))
+            }
+            entry.contentHash?.takeIf { it.isNotBlank() }?.let {
+                append("\n\nSHA-256: ")
+                append(it)
+            }
+            entry.storageFolder?.takeIf { it.isNotBlank() }?.let {
+                append("\nFolder: Downloaded Videos/")
+                append(it)
+            }
+            entry.timestampSummary?.let {
+                append("\n\n")
+                append(it)
             }
             append("\n\n")
             append(entry.url)
@@ -426,5 +779,6 @@ class DownloadHistoryActivity : Activity() {
 
     companion object {
         private const val UNDO_MS = 5_000L
+        private val TEXT_KINDS = setOf("manifest", "infojson", "description", "log", "subtitle")
     }
 }

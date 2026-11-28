@@ -1,0 +1,80 @@
+# Weekly: bump the vendored yt-dlp to its newest release and open a PR whose body is the
+# generated ytdlp/UPSTREAM_DELTA.md, so reviewing an upstream update means reading one PR.
+# The PR only appears when a new release exists; its checks run the trimmed-package tests.
+name: yt-dlp bump
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+defaults:
+  run:
+    working-directory: Share2ArchiveToday
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Python test dependencies
+        run: python -m pip install pytest
+
+      - name: Bump to the newest yt-dlp release
+        id: bump
+        run: |
+          before="$(cat ytdlp/YTDLP_PIN)"
+          (cd third_party/yt-dlp && git fetch --tags --force origin)
+          python tools/sync_ytdlp.py --latest
+          after="$(cat ytdlp/YTDLP_PIN)"
+          echo "before=$before" >> "$GITHUB_OUTPUT"
+          echo "after=$after" >> "$GITHUB_OUTPUT"
+          if [ "$before" = "$after" ]; then echo "changed=false" >> "$GITHUB_OUTPUT"; else echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+
+      - name: Trim and test the shipped package
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          S2A_BUILD_PYTHON: python
+        run: |
+          python tools/trim_ytdlp.py --out ytdlp/build/generated/ytdlp
+          python ytdlp/src/test/python/test_ytdlp_bridge.py
+          python ytdlp/src/test/python/run_upstream_tests.py
+
+      - name: JVM tests
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          S2A_BUILD_PYTHON: python
+        run: ./gradlew :ytdlp:testDebugUnitTest --console=plain
+
+      - name: Open pull request
+        if: steps.bump.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@v7
+        with:
+          path: .
+          branch: ytdlp/bump-${{ steps.bump.outputs.after }}
+          commit-message: "Bump yt-dlp ${{ steps.bump.outputs.before }} → ${{ steps.bump.outputs.after }}"
+          title: "Bump yt-dlp to ${{ steps.bump.outputs.after }}"
+          body-path: Share2ArchiveToday/ytdlp/UPSTREAM_DELTA.md
+          labels: dependencies
+          add-paths: |
+            Share2ArchiveToday/third_party/yt-dlp
+            Share2ArchiveToday/third_party/yt-dlp-ejs
+            Share2ArchiveToday/ytdlp/YTDLP_PIN
+            Share2ArchiveToday/ytdlp/UPSTREAM_DELTA.md

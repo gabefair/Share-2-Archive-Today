@@ -1,16 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:tools="http://schemas.android.com/tools">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
-    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
-    <uses-permission android:name="android.permission.WAKE_LOCK" />
-    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
-    <uses-permission
-        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
-        android:maxSdkVersion="28" />
+    <!-- Downloads run as user-initiated data transfer jobs (API 34+). -->
+    <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
     <!-- Android 11+ package visibility: discover apps that can play/open media. -->
@@ -53,7 +47,13 @@
         </intent>
     </queries>
 
-    <application>
+    <application android:networkSecurityConfig="@xml/network_security_config">
+        <activity
+            android:name=".download.ui.ChallengeActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
+            android:theme="@style/Theme.Share2Archive.Challenge" />
+
         <activity
             android:name=".download.ui.DownloadVideoActivity"
             android:exported="true"
@@ -82,10 +82,19 @@
             android:name=".download.service.DownloadCancelReceiver"
             android:exported="false" />
 
-        <!-- WorkManager's FGS must declare dataSync; Worker.setForeground uses that type. -->
+        <provider
+            android:name=".download.ArchiveFileProvider"
+            android:authorities="${applicationId}.archivefiles"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/archive_file_paths" />
+        </provider>
+
         <service
-            android:name="androidx.work.impl.foreground.SystemForegroundService"
-            android:foregroundServiceType="dataSync"
-            tools:node="merge" />
+            android:name=".download.service.DownloadJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>

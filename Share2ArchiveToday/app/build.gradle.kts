@@ -19,14 +19,17 @@ android {
         targetSdk = 37
         versionCode = 61
         versionName = "6.1"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     flavorDimensions += "distribution"
     productFlavors {
+        // Downloads rely on API 34+: user-initiated data transfer jobs, HttpEngine, and the
+        // in-platform AV1 decoder. The Play flavor has no downloads and keeps its own floor.
         create("foss") {
             dimension = "distribution"
             isDefault = true
-            minSdk = 24
+            minSdk = 34
             ndk {
                 abiFilters += listOf("arm64-v8a")
             }
@@ -37,7 +40,7 @@ android {
         }
         create("dev") {
             dimension = "distribution"
-            minSdk = 24
+            minSdk = 34
             ndk {
                 abiFilters += listOf("arm64-v8a", "x86_64")
             }
@@ -95,6 +98,47 @@ android {
             res.srcDir("src/foss/res")
             manifest.srcFile("src/foss/AndroidManifest.xml")
         }
+        // Tests for foss-only classes; src/test compiles against every flavor, including play.
+        getByName("testDev") {
+            kotlin.srcDir("src/testFoss/java")
+        }
+        // Device tests for the download job; run them on an emulator via the dev flavor.
+        getByName("androidTestDev") {
+            kotlin.srcDir("src/androidTestFoss/java")
+        }
+    }
+}
+
+/**
+ * APK size budget for the F-Droid build. Fails when the arm64 foss release APK grows more than
+ * 3% past the committed baseline in ytdlp/APK_SIZE_BUDGET; after an intentional increase,
+ * update that file in the same change so the growth is reviewed.
+ */
+tasks.register("checkFossApkSize") {
+    group = "verification"
+    description = "Fails if the foss release APK exceeds ytdlp/APK_SIZE_BUDGET by more than 3%."
+    dependsOn("assembleFossRelease")
+    val budgetFile = rootProject.file("ytdlp/APK_SIZE_BUDGET")
+    val apkDir = layout.buildDirectory.dir("outputs/apk/foss/release")
+    inputs.file(budgetFile)
+    doLast {
+        val apk = apkDir.get().asFile.listFiles { f -> f.extension == "apk" }
+            ?.maxByOrNull { it.lastModified() }
+            ?: throw GradleException("No foss release APK in ${apkDir.get().asFile}")
+        val budget = budgetFile.readLines()
+            .map { it.substringBefore('#').trim() }
+            .first { it.isNotEmpty() }
+            .toLong()
+        val limit = budget + budget * 3 / 100
+        val size = apk.length()
+        val delta = (size - budget) * 100.0 / budget
+        println("foss APK: $size bytes (budget $budget, %+.1f%%)".format(delta))
+        if (size > limit) {
+            throw GradleException(
+                "foss APK is $size bytes, more than 3% over the $budget-byte budget. " +
+                    "If the growth is intended, update ytdlp/APK_SIZE_BUDGET.",
+            )
+        }
     }
 }
 
@@ -109,10 +153,13 @@ dependencies {
     "devImplementation"(project(":ytdlp"))
     "fossImplementation"(libs.kotlinx.coroutines.android)
     "devImplementation"(libs.kotlinx.coroutines.android)
-    "fossImplementation"("androidx.work:work-runtime-ktx:2.10.5")
-    "devImplementation"("androidx.work:work-runtime-ktx:2.10.5")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.junit.jupiter:junit-jupiter:5.8.1")
     testImplementation("org.robolectric:robolectric:4.13")
+
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core:1.6.1")
+    androidTestImplementation("junit:junit:4.13.2")
 }

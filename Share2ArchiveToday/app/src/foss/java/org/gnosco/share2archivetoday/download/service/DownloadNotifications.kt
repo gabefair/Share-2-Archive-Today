@@ -7,16 +7,24 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.core.app.NotificationCompat
 import org.gnosco.share2archivetoday.ArchiveToday
 import org.gnosco.share2archivetoday.R
+import org.gnosco.share2archivetoday.download.ui.ChallengeActivity
 import org.gnosco.share2archivetoday.download.ui.DownloadHistoryActivity
 
-/** Rate-limited download notifications shared by the WorkManager worker. */
-class DownloadNotifications(private val context: Context) {
+/**
+ * Rate-limited notifications for one download.
+ *
+ * [notificationId] is the UIDT job's notification; several downloads can run at once, so
+ * every PendingIntent request code is derived from the download id rather than a constant.
+ */
+class DownloadNotifications(
+    private val context: Context,
+    private val notificationId: Int,
+) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastNotifyAtMs = 0L
@@ -24,7 +32,7 @@ class DownloadNotifications(private val context: Context) {
     private var lastStatusText: String? = null
 
     init {
-        ensureChannel()
+        ensureChannel(context)
     }
 
     fun ongoing(
@@ -41,7 +49,6 @@ class DownloadNotifications(private val context: Context) {
             .setContentText(content)
             .setOnlyAlertOnce(true)
             .setOngoing(true)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
             .addAction(0, context.getString(R.string.download_cancel), cancelPendingIntent(downloadId))
             .addAction(0, context.getString(R.string.download_history_action), historyPendingIntent())
         if (indeterminate) b.setProgress(0, 0, true) else b.setProgress(max, progress, false)
@@ -78,24 +85,19 @@ class DownloadNotifications(private val context: Context) {
         }
     }
 
-    /** Updates the ongoing FGS notification without going through WorkManager's Future API. */
-    fun notifyOngoing(notification: Notification) {
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.notify(NOTIFICATION_ID, notification)
-    }
-
+    /** Posted after the job ends; tagged by download id so concurrent results don't collide. */
     fun finished(
         success: Boolean,
         title: String,
+        downloadId: String,
         uri: Uri?,
         error: String?,
-        silent: Boolean = false,
         pageUrl: String? = null,
+        verifyUrl: String? = null,
     ) {
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.cancel(NOTIFICATION_ID)
-        if (silent) return
+        val nm = context.getSystemService(NotificationManager::class.java)
         val text = if (success) "Download complete" else (error ?: "Download failed")
+        val code = downloadId.hashCode()
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle(title)
@@ -105,7 +107,17 @@ class DownloadNotifications(private val context: Context) {
             .setOnlyAlertOnce(true)
             .addAction(0, context.getString(R.string.download_history_action), historyPendingIntent())
         pageUrl?.let {
-            builder.addAction(0, context.getString(R.string.download_archive_page), archivePendingIntent(it))
+            builder.addAction(0, context.getString(R.string.download_archive_page), archivePendingIntent(it, code))
+        }
+        verifyUrl?.let {
+            val verify = ChallengeActivity.intent(context, it, retryDownloadId = downloadId)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val pending = PendingIntent.getActivity(
+                context, code + 1, verify,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(0, context.getString(R.string.download_verify_in_browser), pending)
+            builder.setContentIntent(pending)
         }
         if (success && uri != null) {
             val open = org.gnosco.share2archivetoday.download.OpenDownloadedMedia
@@ -113,12 +125,12 @@ class DownloadNotifications(private val context: Context) {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             builder.setContentIntent(
                 PendingIntent.getActivity(
-                    context, 2, open,
+                    context, code, open,
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
             )
         }
-        nm.notify(NOTIFICATION_DONE_ID, builder.build())
+        nm.notify(downloadId, NOTIFICATION_DONE_ID, builder.build())
     }
 
     private fun cancelPendingIntent(downloadId: String): PendingIntent {
@@ -131,11 +143,11 @@ class DownloadNotifications(private val context: Context) {
         )
     }
 
-    private fun archivePendingIntent(pageUrl: String): PendingIntent {
+    private fun archivePendingIntent(pageUrl: String, requestCode: Int): PendingIntent {
         val i = Intent(Intent.ACTION_VIEW, Uri.parse(ArchiveToday.submissionUrl(pageUrl)))
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return PendingIntent.getActivity(
-            context, 4, i,
+            context, requestCode, i,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
     }
@@ -148,26 +160,23 @@ class DownloadNotifications(private val context: Context) {
         )
     }
 
-    fun ensureChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        nm.createNotificationChannel(
-            NotificationChannel(
-                CHANNEL_ID,
-                context.getString(R.string.download_channel_name),
-                NotificationManager.IMPORTANCE_LOW,
-            )
-        )
-    }
-
     companion object {
         const val CHANNEL_ID = "video_downloads"
-        const val NOTIFICATION_ID = 42
         const val NOTIFICATION_DONE_ID = 43
         const val ACTION_CANCEL = "org.gnosco.share2archivetoday.action.CANCEL_DOWNLOAD"
         const val EXTRA_DOWNLOAD_ID = "download_id"
         private const val NOTIFY_MIN_INTERVAL_MS = 2_500L
         private const val NOTIFY_STATUS_MIN_INTERVAL_MS = 1_200L
         private const val NOTIFY_MIN_PCT_STEP = 10
+
+        fun ensureChannel(context: Context) {
+            context.getSystemService(NotificationManager::class.java).createNotificationChannel(
+                NotificationChannel(
+                    CHANNEL_ID,
+                    context.getString(R.string.download_channel_name),
+                    NotificationManager.IMPORTANCE_LOW,
+                )
+            )
+        }
     }
 }

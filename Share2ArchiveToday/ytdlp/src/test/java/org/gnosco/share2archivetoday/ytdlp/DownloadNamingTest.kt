@@ -34,18 +34,25 @@ class DownloadNamingTest {
 
     @Test
     fun downloadIdIsStableForTheSameRequest() {
-        val a = DownloadNaming.downloadId("https://x/v", "137", listOf("140"), null)
-        val b = DownloadNaming.downloadId("https://x/v", "137", listOf("140"), null)
+        val a = DownloadNaming.downloadId("https://x/v", listOf("137", "140"), "hd")
+        val b = DownloadNaming.downloadId("https://x/v", listOf("137", "140"), "hd")
         assertEquals(a, b)
     }
 
     @Test
     fun downloadIdChangesWithFormatSelection() {
-        val a = DownloadNaming.downloadId("https://x/v", "137", listOf("140"), null)
-        val b = DownloadNaming.downloadId("https://x/v", "248", listOf("140"), null)
-        val c = DownloadNaming.downloadId("https://y/v", "137", listOf("140"), null)
+        val a = DownloadNaming.downloadId("https://x/v", listOf("137", "140"), "hd")
+        val b = DownloadNaming.downloadId("https://x/v", listOf("248", "140"), "hd")
+        val c = DownloadNaming.downloadId("https://y/v", listOf("137", "140"), "hd")
         assertNotEquals(a, b)
         assertNotEquals(a, c)
+    }
+
+    @Test
+    fun downloadIdSeparatesVideoFromAudioExtractionOfTheSameStream() {
+        val video = DownloadNaming.downloadId("https://x/v", listOf("18"), "share")
+        val audio = DownloadNaming.downloadId("https://x/v", listOf("18"), "audio")
+        assertNotEquals(video, audio)
     }
 
     @Test
@@ -68,5 +75,23 @@ class DownloadNamingTest {
     fun folderNameIncludesShortId() {
         assertEquals("Clip [abc123]", DownloadNaming.folderName("Clip", "abc123"))
         assertEquals("Clip", DownloadNaming.folderName("Clip", ""))
+    }
+
+    @Test
+    fun itemFoldersNestUnderDownloadedVideos() {
+        assertEquals(
+            "Download/Share2Archive/Downloaded Videos/Clip [abc]",
+            DownloadsPublisher.relativePath("Clip [abc]"),
+        )
+        assertEquals("Download/Share2Archive/Downloaded Videos", DownloadsPublisher.relativePath(null))
+    }
+
+    @Test
+    fun aTitleThatLooksLikeTheRootFolderIsStillNested() {
+        // The old prefix check treated this as an already-rooted path.
+        assertEquals(
+            "Download/Share2Archive/Downloaded Videos/Downloaded Videos of cats [x]",
+            DownloadsPublisher.relativePath("Downloaded Videos of cats [x]"),
+        )
     }
 }

@@ -18,6 +18,8 @@ object DownloadErrorMessages {
                 context.getString(R.string.download_err_not_found)
             Kind.PRIVATE_OR_LOGIN ->
                 context.getString(R.string.download_err_private)
+            Kind.BOT_CHECK ->
+                context.getString(R.string.download_err_bot_check)
             Kind.GEO_BLOCKED ->
                 context.getString(R.string.download_err_geo)
             Kind.NETWORK ->
@@ -45,6 +47,7 @@ object DownloadErrorMessages {
             Kind.UNSUPPORTED_URL -> context.getString(R.string.download_err_unsupported_title)
             Kind.INCOMPLETE_FRAGMENTS -> context.getString(R.string.download_err_incomplete_title)
             Kind.NO_SPACE -> context.getString(R.string.download_err_no_space_title)
+            Kind.BOT_CHECK -> context.getString(R.string.download_err_bot_check_title)
             else -> context.getString(R.string.download_err_title)
         }
     }
