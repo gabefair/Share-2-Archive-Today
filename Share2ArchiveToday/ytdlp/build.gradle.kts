@@ -18,7 +18,7 @@ android {
 
     defaultConfig {
         // Only the foss/dev flavors consume this module, and both require API 34.
-        minSdk = 37
+        minSdk = 34
         ndk {
             // App flavors filter further; include emulator ABI for :dev builds.
             // FOSS ships arm64-v8a only (Chaquopy + yt-dlp size/compat).
