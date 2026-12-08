@@ -9,6 +9,6 @@ class DownloadCancelReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         if (intent?.action != DownloadNotifications.ACTION_CANCEL) return
         val id = intent.getStringExtra(DownloadNotifications.EXTRA_DOWNLOAD_ID)
-        DownloadScheduler.cancel(context, id)
+        DownloadQueue.cancel(context, id)
     }
 }

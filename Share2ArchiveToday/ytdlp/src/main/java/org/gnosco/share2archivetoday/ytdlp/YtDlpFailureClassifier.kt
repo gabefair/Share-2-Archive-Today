@@ -30,6 +30,8 @@ object YtDlpFailureClassifier {
         NO_SPACE,
         /** Media3 could not put these codecs in an MP4 container. */
         MUX_FAILED,
+        /** The site changed and yt-dlp's extractor for it crashed or found nothing it expected. */
+        EXTRACTOR_BROKEN,
         OTHER,
     }
 
@@ -48,7 +50,8 @@ object YtDlpFailureClassifier {
         val msg = rootMessage(throwable).lowercase()
         return when {
             "downloadcancelled" in msg || "download cancelled" in msg -> Kind.CANCELLED
-            "unsupported url" in msg -> Kind.UNSUPPORTED_URL
+            // The second is raised by ytdlp_bridge for article/listing pages with no video.
+            "unsupported url" in msg || "no playable video found" in msg -> Kind.UNSUPPORTED_URL
             // Before the 403 and "sign in" checks: these arrive as 403s and as
             // "Sign in to confirm you're not a bot".
             BOT_CHECK_MARKERS.any { it in msg } -> Kind.BOT_CHECK
@@ -79,6 +82,9 @@ object YtDlpFailureClassifier {
             "enospc" in msg || "no space left" in msg || "not enough space" in msg ->
                 Kind.NO_SPACE
             "muxer" in msg -> Kind.MUX_FAILED
+            "an extractor error has occurred" in msg ||
+                "unable to extract" in msg ||
+                "please report this issue" in msg -> Kind.EXTRACTOR_BROKEN
             else -> Kind.OTHER
         }
     }

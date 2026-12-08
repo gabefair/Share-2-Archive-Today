@@ -68,6 +68,9 @@
     <string name="download_status_missing">Missing</string>
     <string name="download_size_unknown">Size unknown</string>
     <string name="download_continue_in_notifications">Download will continue in your notifications</string>
+    <string name="download_queued">Queued — starts when the current download finishes (one at a time on mobile data, two on Wi-Fi)</string>
+    <string name="download_queued_position">Queued (#%1$d) — waiting for another download to finish</string>
+    <string name="download_summary">%1$d downloading · %2$d queued</string>
     <string name="download_no_player">No app found to open this file. Install a video player, or open it from Downloads → Share2Archive → Downloaded Videos.</string>
     <string name="download_open_with">Open with</string>
     <string name="download_err_title">Couldn\'t download</string>
@@ -89,6 +92,8 @@
     <string name="download_err_incomplete">Part of the video could not be fetched, so the file would have had gaps. Nothing was saved. Try again, or pick a different quality.</string>
     <string name="download_err_no_space_title">Not enough space</string>
     <string name="download_err_no_space">There isn\'t enough free storage for this download. Free some space and try again.</string>
+    <string name="download_err_extractor_broken_title">Site support is broken</string>
+    <string name="download_err_extractor_broken">yt-dlp couldn\'t read this page, usually because the site changed. Try Download history → More → Update yt-dlp, or share a direct link to the video file instead.</string>
     <string name="download_err_mux">The downloaded streams could not be combined on this device. They were kept, so Retry from History will not download them again.</string>
     <string name="download_notifications_denied">Notifications are off, so progress won\'t show in the shade. The download still runs; you can follow or stop it from the system Task Manager.</string>
     <string name="download_archive_metadata">Archivist metadata</string>

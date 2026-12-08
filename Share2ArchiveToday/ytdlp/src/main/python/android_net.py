@@ -44,6 +44,23 @@ READ_CHUNK = 256 * 1024
 _DROP_REQUEST_HEADERS = {"accept-encoding", "connection", "host", "content-length"}
 
 
+def _asks_for_identity(name: str, value: str) -> bool:
+    """yt-dlp's downloader sends Accept-Encoding: identity and checks Content-Length."""
+    return name.lower() == "accept-encoding" and str(value).strip().lower() == "identity"
+
+
+def _length_may_be_compressed(pairs: list) -> bool:
+    """Whether Content-Length may count the compressed body rather than the bytes read.
+
+    HttpEngine advertises gzip/br even when the request asks for identity, decodes the
+    body, and strips Content-Encoding from the headers it returns. YouTube's timedtext
+    subtitles then arrive as 35 KB of VTT under "Content-Length: 7829", which yt-dlp
+    reports as "Downloaded N bytes, expected M". Servers compress text, not media.
+    """
+    ctype = next((str(v) for k, v in pairs if k.lower() == "content-type"), "").lower()
+    return not ctype.startswith(("video/", "audio/", "image/"))
+
+
 def set_bridge(bridge: Any) -> None:
     global _bridge
     _bridge = bridge
@@ -184,7 +201,8 @@ class AndroidHttpEngineRH(ImpersonateRequestHandler):
             headers = self._get_impersonate_headers(request)
         else:
             headers = self._get_headers(request)
-        return {k: v for k, v in headers.items() if k.lower() not in _DROP_REQUEST_HEADERS}
+        return {k: v for k, v in headers.items()
+                if k.lower() not in _DROP_REQUEST_HEADERS or _asks_for_identity(k, v)}
 
     def _send(self, request):
         cookiejar = self._get_cookiejar(request)
@@ -193,6 +211,7 @@ class AndroidHttpEngineRH(ImpersonateRequestHandler):
         url = request.url
         body = _body_bytes(request.data)
         headers = self._request_headers(request)
+        wants_identity = any(_asks_for_identity(k, v) for k, v in headers.items())
         explicit_cookie = next((v for k, v in headers.items() if k.lower() == "cookie"), None)
 
         for hop in range(MAX_REDIRECTS + 1):
@@ -232,6 +251,9 @@ class AndroidHttpEngineRH(ImpersonateRequestHandler):
             if any(k.lower() == "content-encoding" for k, _ in pairs):
                 # Cronet already decoded the body; the declared length no longer applies.
                 pairs = [(k, v) for k, v in pairs if k.lower() not in ("content-encoding", "content-length")]
+            elif wants_identity and _length_may_be_compressed(pairs):
+                # Truncation is still caught: Chromium checks the length on the wire.
+                pairs = [(k, v) for k, v in pairs if k.lower() != "content-length"]
             response = Response(
                 io.BufferedReader(_CallReader(call), READ_CHUNK),
                 str(call.getUrl() or url),

@@ -265,7 +265,9 @@ class UrlOptimizer {
             "feature",
             "ab_channel",
             "t",
-            "si"
+            "si",
+            "is", // share id added by newer YouTube app versions
+            "pp" // search / feed origin
         )
         return param in youtubeParams
     }

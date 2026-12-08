@@ -32,6 +32,7 @@ import android_jsc
 import android_net
 import android_pot
 import android_webview
+import extra_extractors
 
 try:
     from yt_dlp.version import RELEASE_GIT_HEAD as YTDLP_GIT_HEAD
@@ -219,6 +220,9 @@ def _base_opts(url: Optional[str] = None, **extra: Any) -> dict:
         # Keep warnings flowing to the logger; only the console is silenced.
         "no_warnings": False,
         "noplaylist": True,
+        # A shared playlist/channel/article resolves to its first video only; without this
+        # yt-dlp extracts (or downloads) every entry before _resolve_single picks one.
+        "playlist_items": "1",
         "hls_prefer_native": True,
         "socket_timeout": 30,
         # None = do not skip age-restricted / adult extractors or videos.
@@ -262,20 +266,45 @@ def _extract_info(ydl: YoutubeDL, url: str, *, download: bool) -> tuple:
     wall, bot check, geo block or removal is reported as such: retrying Generic there adds
     bot pressure and can archive a different video from the same page.
     """
+    extra = extra_extractors.match(url)
+    if extra is not None:
+        # Appended after Generic (which claims every URL), so it is only reached by key.
+        ydl.add_info_extractor(extra())
+        return ydl.extract_info(url, download=download, ie_key=extra.ie_key()), None
     try:
-        return ydl.extract_info(url, download=download), None
+        info = ydl.extract_info(url, download=download)
     except Exception as site_err:
         if not _generic_fallback_allowed(site_err):
             raise
-        params = dict(ydl.params)
-        params["force_generic_extractor"] = True
         try:
-            with YoutubeDL(params) as generic:
-                info = generic.extract_info(url, download=download)
+            # ie_key, not the force_generic_extractor param: that param is ignored for
+            # a top-level URL, and would also force Generic onto embeds Generic finds.
+            info = ydl.extract_info(url, download=download, ie_key="Generic")
         except Exception:
             # Prefer the site-specific error (usually more informative).
             raise site_err from None
         return info, {"generic_fallback": True, "site_error": str(site_err)[:500]}
+    if _found_nothing(info) and str(info.get("extractor_key") or "").lower() != "generic":
+        # Some site extractors (e.g. NPR) only read an API and return an empty playlist
+        # when the page's video is an embed they don't handle.
+        try:
+            generic = ydl.extract_info(url, download=download, ie_key="Generic")
+        except Exception:
+            return info, None
+        if not _found_nothing(generic):
+            site = info.get("extractor_key") or info.get("extractor") or "site"
+            return generic, {"generic_fallback": True, "site_error": f"{site} extractor found no media"}
+    return info, None
+
+
+def _audio_only(info: dict) -> bool:
+    """True when every format is declared audio-only (an unknown vcodec may be video)."""
+    formats = info.get("formats") or ([info] if info.get("url") else [])
+    return bool(formats) and all(f.get("vcodec") == "none" for f in formats)
+
+
+def _found_nothing(info: dict) -> bool:
+    return info.get("_type") in ("playlist", "multi_video") and not info.get("entries")
 
 
 def _resolve_single(ydl: YoutubeDL, url: str, *, download: bool) -> tuple:
@@ -306,6 +335,9 @@ def _resolve_single(ydl: YoutubeDL, url: str, *, download: bool) -> tuple:
             break
         info, nested_fallback = _extract_info(ydl, nested, download=download)
         fallback = fallback or nested_fallback
+    if info.get("_type") in ("playlist", "multi_video"):
+        # Matched by YtDlpFailureClassifier; an empty preset list would read as a codec problem.
+        raise RuntimeError(f"No playable video found on this page ({info.get('extractor_key') or 'unknown'})")
     return info, fallback
 
 
@@ -360,7 +392,9 @@ def probe(url: str) -> str:
         info, fallback = _resolve_single(ydl, url, download=False)
 
     presets = {}
-    for name in PRESETS:
+    # Every video preset would pick the same audio file; Archive still adds the sidecars.
+    names = ("archive", "audio") if _audio_only(info) else PRESETS
+    for name in names:
         choice = select_preset(info, name)
         if choice:
             presets[name] = choice

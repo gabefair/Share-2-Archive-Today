@@ -26,7 +26,9 @@ import org.gnosco.share2archivetoday.download.DownloadErrorMessages
 import org.gnosco.share2archivetoday.download.OpenDownloadedMedia
 import org.gnosco.share2archivetoday.download.history.DownloadHistoryStore
 import org.gnosco.share2archivetoday.download.history.HistoryEntry
+import org.gnosco.share2archivetoday.download.service.DownloadQueue
 import org.gnosco.share2archivetoday.download.service.DownloadScheduler
+import org.gnosco.share2archivetoday.ytdlp.DownloadNaming
 import org.gnosco.share2archivetoday.ytdlp.Preset
 import org.gnosco.share2archivetoday.ytdlp.PresetChoice
 import org.gnosco.share2archivetoday.ytdlp.PresetLabels
@@ -58,8 +60,8 @@ class DownloadVideoActivity : MainActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         if (deferShareIntentHandling()) {
-            pendingShareUrl = intent?.getStringExtra(Intent.EXTRA_TEXT)
-                ?: intent?.let { extractUrlFromShare(it) }
+            pendingShareUrl = intent?.let { extractUrlFromShare(it) }
+                ?: intent?.getStringExtra(Intent.EXTRA_TEXT)
             ActivityCompat.requestPermissions(
                 this,
                 arrayOf(Manifest.permission.POST_NOTIFICATIONS),
@@ -96,6 +98,7 @@ class DownloadVideoActivity : MainActivity() {
     override fun fourSteps(url: String) {
         val processed = processArchiveUrl(url)
         val cleaned = handleURL(processed)
+        if (cleaned != url) Log.i(TAG, "Cleaned shared URL: $url -> $cleaned")
 
         val history = DownloadHistoryStore(this)
         val existing = history.findSuccessful(cleaned)
@@ -354,9 +357,15 @@ class DownloadVideoActivity : MainActivity() {
         options: Options,
     ) {
         maybeWarnCellular(choice.estimatedBytes) { wifiOnly ->
+            val pageUrl = probe.webpageUrl ?: originalUrl
+            val downloadId = DownloadNaming.downloadId(
+                pageUrl,
+                choice.formatIds,
+                preset.key + if (options.transcode) "+transcode" else "",
+            )
             val scheduled = DownloadScheduler.start(
                 this,
-                url = probe.webpageUrl ?: originalUrl,
+                url = pageUrl,
                 title = probe.title,
                 originalUrl = originalUrl,
                 preset = preset,
@@ -370,15 +379,20 @@ class DownloadVideoActivity : MainActivity() {
                 keepOriginalStreams = options.keepOriginalStreams,
                 timestampProof = options.timestampProof,
             )
-            Toast.makeText(
-                applicationContext,
-                when {
-                    !scheduled -> R.string.download_schedule_failed
-                    wifiOnly -> R.string.download_waiting_for_wifi
-                    else -> R.string.download_continue_in_notifications
-                },
-                Toast.LENGTH_LONG,
-            ).show()
+            val toast = when {
+                !scheduled -> getString(R.string.download_schedule_failed)
+                wifiOnly -> getString(R.string.download_waiting_for_wifi)
+                !DownloadQueue.isScheduled(this, downloadId) -> {
+                    val place = DownloadQueue.position(this, downloadId)
+                    if (place != null) {
+                        getString(R.string.download_queued_position, place)
+                    } else {
+                        getString(R.string.download_queued)
+                    }
+                }
+                else -> getString(R.string.download_continue_in_notifications)
+            }
+            Toast.makeText(applicationContext, toast, Toast.LENGTH_LONG).show()
             finish()
         }
     }
@@ -404,6 +418,11 @@ class DownloadVideoActivity : MainActivity() {
         val cm = getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager
         val caps = cm.getNetworkCapabilities(cm.activeNetwork ?: return false) ?: return false
         return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        DownloadQueue.pump(this)
     }
 
     override fun onDestroy() {

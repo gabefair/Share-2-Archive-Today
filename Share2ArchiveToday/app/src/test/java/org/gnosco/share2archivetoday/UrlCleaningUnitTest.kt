@@ -284,4 +284,15 @@ class UrlCleaningUnitTest {
 
         assertEquals("Chrome text fragments should be stripped", "https://example.com/page", result)
     }
+
+    @Test
+    fun testYoutubeShareTrackersAreUnwanted() {
+        val optimizer = UrlOptimizer()
+        for (param in listOf("si", "is", "pp", "feature")) {
+            assertTrue("$param should be stripped from YouTube links", optimizer.isUnwantedYoutubeParam(param))
+        }
+        for (param in listOf("v", "list", "index")) {
+            assertFalse("$param identifies the video and must stay", optimizer.isUnwantedYoutubeParam(param))
+        }
+    }
 }

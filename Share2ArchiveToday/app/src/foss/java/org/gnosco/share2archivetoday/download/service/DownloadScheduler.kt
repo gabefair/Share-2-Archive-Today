@@ -42,14 +42,20 @@ object DownloadScheduler {
     fun enqueue(context: Context, request: DownloadRequest, replace: Boolean = false): Boolean {
         val scheduler = context.getSystemService(JobScheduler::class.java)
         val jobId = jobIdFor(request.downloadId)
-        if (!replace && scheduler.getPendingJob(jobId) != null) {
+        val pending = scheduler.getPendingJob(jobId)
+        // Jobs scheduled by earlier builds required NOT_VPN and never run behind a VPN.
+        val stale = pending?.requiredNetwork?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true
+        if (!replace && pending != null && !stale) {
             Log.i(TAG, "Download ${request.downloadId} already scheduled")
             return true
         }
         if (replace) resetAttempts(context, request.downloadId)
 
+        // NetworkRequest.Builder adds NOT_VPN by default, and an app's default network behind
+        // a VPN is the VPN, so the job would wait forever. JobInfo's own network types drop it too.
         val network = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .removeCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
             .apply { if (request.wifiOnly) addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) }
             .build()
         val info = JobInfo.Builder(jobId, ComponentName(context, DownloadJobService::class.java))
@@ -71,6 +77,17 @@ object DownloadScheduler {
         return ok
     }
 
+    /** Re-schedules downloads left waiting by the NOT_VPN constraint of earlier builds. */
+    fun rescheduleStale(context: Context) {
+        val scheduler = context.getSystemService(JobScheduler::class.java)
+        for (job in scheduler.allPendingJobs) {
+            if (job.requiredNetwork?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) != true) continue
+            val request = requestFrom(job.extras) ?: continue
+            Log.i(TAG, "Re-scheduling ${request.downloadId} without the VPN restriction")
+            DownloadQueue.offer(context, request, replace = true)
+        }
+    }
+
     fun requestFrom(extras: PersistableBundle): DownloadRequest? =
         extras.getString(EXTRA_REQUEST)
             ?.let { runCatching { DownloadRequest.fromJson(JSONObject(it)) }.getOrNull() }
@@ -89,7 +106,7 @@ object DownloadScheduler {
     fun retry(context: Context, entry: HistoryEntry): Boolean {
         val request = entry.retry ?: return false
         // Same id, so the scratch directory and its partial files are reused.
-        return enqueue(context, request.copy(downloadId = entry.id), replace = true)
+        return DownloadQueue.offer(context, request.copy(downloadId = entry.id), replace = true)
     }
 
     fun start(
@@ -107,7 +124,7 @@ object DownloadScheduler {
         transcode: Boolean = false,
         keepOriginalStreams: Boolean = false,
         timestampProof: Boolean = false,
-    ): Boolean = enqueue(
+    ): Boolean = DownloadQueue.offer(
         context,
         DownloadRequest(
             // A re-encoded copy is a different output from the same streams.

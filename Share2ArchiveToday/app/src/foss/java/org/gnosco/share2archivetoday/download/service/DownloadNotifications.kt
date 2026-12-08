@@ -47,13 +47,19 @@ class DownloadNotifications(
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(title)
             .setContentText(content)
-            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+            .setGroup(GROUP_ACTIVE)
+            // The channel alerts for finished downloads; progress updates stay quiet.
+            .setSilent(true)
             .setOngoing(true)
             .addAction(0, context.getString(R.string.download_cancel), cancelPendingIntent(downloadId))
             .addAction(0, context.getString(R.string.download_history_action), historyPendingIntent())
         if (indeterminate) b.setProgress(0, 0, true) else b.setProgress(max, progress, false)
         return b.build()
     }
+
+    fun queued(position: Int, title: String, downloadId: String): Notification =
+        ongoing(context.getString(R.string.download_queued_position, position), title, downloadId)
 
     fun postProgress(title: String, downloadId: String, downloaded: Long, total: Long, publish: (Notification) -> Unit) {
         mainHandler.post {
@@ -161,7 +167,11 @@ class DownloadNotifications(
     }
 
     companion object {
-        const val CHANNEL_ID = "video_downloads"
+        const val CHANNEL_ID = "video_downloads_v2"
+        /** Was IMPORTANCE_LOW, which hides downloads from the status bar; importance can't be raised in place. */
+        private const val LEGACY_CHANNEL_ID = "video_downloads"
+        private const val GROUP_ACTIVE = "org.gnosco.share2archivetoday.downloads"
+        private const val NOTIFICATION_SUMMARY_ID = 40
         const val NOTIFICATION_DONE_ID = 43
         const val ACTION_CANCEL = "org.gnosco.share2archivetoday.action.CANCEL_DOWNLOAD"
         const val EXTRA_DOWNLOAD_ID = "download_id"
@@ -170,12 +180,44 @@ class DownloadNotifications(
         private const val NOTIFY_MIN_PCT_STEP = 10
 
         fun ensureChannel(context: Context) {
-            context.getSystemService(NotificationManager::class.java).createNotificationChannel(
+            val nm = context.getSystemService(NotificationManager::class.java)
+            nm.deleteNotificationChannel(LEGACY_CHANNEL_ID)
+            nm.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
                     context.getString(R.string.download_channel_name),
-                    NotificationManager.IMPORTANCE_LOW,
+                    NotificationManager.IMPORTANCE_DEFAULT,
                 )
+            )
+        }
+
+        /** One expandable entry in the shade once two or more downloads are running or queued. */
+        fun updateSummary(context: Context, running: Int, queued: Int) {
+            val nm = context.getSystemService(NotificationManager::class.java)
+            if (running + queued < 2) {
+                nm.cancel(NOTIFICATION_SUMMARY_ID)
+                return
+            }
+            ensureChannel(context)
+            val text = context.getString(R.string.download_summary, running, queued)
+            val history = PendingIntent.getActivity(
+                context, 1, Intent(context, DownloadHistoryActivity::class.java),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            nm.notify(
+                NOTIFICATION_SUMMARY_ID,
+                NotificationCompat.Builder(context, CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_download)
+                    .setContentTitle(context.getString(R.string.download_channel_name))
+                    .setContentText(text)
+                    .setSubText(text)
+                    .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                    .setGroup(GROUP_ACTIVE)
+                    .setGroupSummary(true)
+                    .setSilent(true)
+                    .setOngoing(true)
+                    .setContentIntent(history)
+                    .build(),
             )
         }
     }

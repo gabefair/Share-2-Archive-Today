@@ -67,6 +67,10 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self._send(MPD_FIXTURE.read_bytes(), "application/dash+xml")
         elif path == "/video.mp4":
             self._send(MP4_BYTES, "video/mp4")
+        elif path == "/audio.mp3":
+            self._send(b"ID3\x04\x00\x00\x00\x00\x00\x00" + bytes(512), "audio/mpeg")
+        elif path == "/subs.vtt":
+            self._send(b"WEBVTT\n\n00:00.000 --> 00:01.000\nhello\n", "text/vtt; charset=utf-8")
         elif path == "/stream.m3u8":
             playlist = (
                 "#EXTM3U\n"
@@ -179,6 +183,10 @@ class BridgeTest(_ServerCase):
         self.assertTrue(payload["presets"]["hd"]["format_ids"])
         self.assertTrue(payload["webpage_url"].endswith("/video.mp4"))
         self.assertIn(payload["js_challenges"], ("solved", "unavailable"))
+
+    def test_audio_only_source_offers_archive_and_audio(self):
+        payload = json.loads(ytdlp_bridge.probe(f"{self.base}/audio.mp3"))
+        self.assertEqual({"archive", "audio"}, set(payload["presets"]))
 
     # --- presets: selection is yt-dlp's own sorter ---
 
@@ -738,6 +746,81 @@ class GenericFallbackTest(unittest.TestCase):
     def test_generic_failures_are_not_retried_with_generic(self):
         self.assertFalse(ytdlp_bridge._generic_fallback_allowed(self._err("Unable to extract title", ie="generic")))
 
+    class _StubYdl:
+        """Answers extract_info per extractor, recording which ones were asked."""
+
+        def __init__(self, site, generic):
+            self.site, self.generic, self.calls = site, generic, []
+
+        def extract_info(self, url, download=False, ie_key=None):
+            self.calls.append(ie_key)
+            answer = self.generic if ie_key == "Generic" else self.site
+            if isinstance(answer, Exception):
+                raise answer
+            return answer
+
+    _VIDEO = {"id": "v", "formats": [{"format_id": "mp4", "url": "https://x/v.mp4"}]}
+    _EMPTY = {"_type": "playlist", "entries": [], "extractor_key": "Npr"}
+
+    def test_broken_site_extractor_retries_with_generic_ie_key(self):
+        ydl = self._StubYdl(self._err("Unable to extract video data"), self._VIDEO)
+        info, fallback = ytdlp_bridge._extract_info(ydl, "https://x/page", download=False)
+        self.assertEqual([None, "Generic"], ydl.calls)
+        self.assertIs(self._VIDEO, info)
+        self.assertTrue(fallback["generic_fallback"])
+
+    def test_empty_site_playlist_retries_with_generic(self):
+        ydl = self._StubYdl(self._EMPTY, self._VIDEO)
+        info, fallback = ytdlp_bridge._extract_info(ydl, "https://x/article", download=False)
+        self.assertIs(self._VIDEO, info)
+        self.assertIn("Npr", fallback["site_error"])
+
+    def test_page_without_any_video_says_so(self):
+        ydl = self._StubYdl(self._EMPTY, self._err("Unsupported URL", ie="generic"))
+        with self.assertRaisesRegex(RuntimeError, "No playable video found on this page"):
+            ytdlp_bridge._resolve_single(ydl, "https://x/article", download=False)
+
+
+class ExtraExtractorsTest(unittest.TestCase):
+    STORY = "https://www.npr.org/2026/12/06/nx-s1-6066552/new-treatment-virus"
+    PAGE = (
+        '<html><head><meta property="og:title" content="A potential antiviral, found in iguanas">'
+        '</head><body><script>{"audioUrl":"https:\\/\\/ondemand.npr.org\\/anon.npr-mp3\\/a.mp3'
+        '?t=progseg&e=nx-s1-6002396&d=174&size=2784906&sc=siteplayer"}</script></body></html>'
+    )
+
+    def test_only_new_style_npr_story_ids_are_claimed(self):
+        import extra_extractors
+        self.assertIs(extra_extractors.S2aNprStoryIE, extra_extractors.match(self.STORY))
+        self.assertIsNone(extra_extractors.match("https://www.npr.org/2020/01/01/123456789/old-story"))
+        self.assertIsNone(extra_extractors.match("https://example.com/2026/12/06/nx-s1-1/x"))
+
+    def _ie(self, page):
+        import extra_extractors
+        from yt_dlp import YoutubeDL
+        ie = extra_extractors.S2aNprStoryIE(YoutubeDL({"quiet": True}))
+        ie._download_webpage = lambda url, video_id, *a, **k: page
+        return ie
+
+    def test_npr_story_audio_comes_from_the_player_json(self):
+        ie = self._ie(self.PAGE)
+        info = ie._real_extract(self.STORY)
+        self.assertEqual("nx-s1-6066552", info["id"])
+        self.assertEqual("A potential antiviral, found in iguanas", info["title"])
+        self.assertEqual(174, info["duration"])
+        (fmt,) = info["formats"]
+        self.assertTrue(fmt["url"].startswith("https://ondemand.npr.org/anon.npr-mp3/a.mp3?"))
+        self.assertEqual(("none", 2784906), (fmt["vcodec"], fmt["filesize"]))
+        self.assertTrue(ytdlp_bridge._audio_only(info))
+
+    def test_npr_story_without_audio_says_no_video(self):
+        from yt_dlp.utils import ExtractorError
+        with self.assertRaisesRegex(ExtractorError, "No playable video found"):
+            self._ie("<html></html>")._real_extract(self.STORY)
+
+    def test_unknown_video_codec_is_not_treated_as_audio(self):
+        self.assertFalse(ytdlp_bridge._audio_only({"formats": [{"url": "https://x/v.mp4"}]}))
+
 
 class ProbeReuseTest(_ServerCase):
     def tearDown(self):
@@ -952,6 +1035,28 @@ class HttpEngineHandlerTest(_ServerCase):
         self.assertEqual(b"hop=1", body)
         self.assertEqual(2, len(self.engine.requests), "the redirect is followed in Python")
         self.assertNotIn("Accept-Encoding", self.engine.requests[0][2])
+
+    def test_downloader_identity_encoding_reaches_the_engine(self):
+        from yt_dlp.networking.common import Request
+        with self._ydl() as ydl:
+            ydl.urlopen(Request(f"{self.base}/video.mp4", headers={"Accept-Encoding": "identity"})).read()
+            ydl.urlopen(Request(f"{self.base}/video.mp4", headers={"Accept-Encoding": "gzip, br"})).read()
+        self.assertEqual("identity", self.engine.requests[0][2].get("Accept-Encoding"))
+        self.assertNotIn("Accept-Encoding", self.engine.requests[1][2], "Cronet negotiates compression itself")
+
+    def test_identity_download_of_text_drops_a_length_cronet_may_have_decoded(self):
+        from yt_dlp.networking.common import Request
+        identity = {"Accept-Encoding": "identity"}
+        with self._ydl() as ydl:
+            subs = ydl.urlopen(Request(f"{self.base}/subs.vtt", headers=identity))
+            media = ydl.urlopen(Request(f"{self.base}/video.mp4", headers=identity))
+            page = ydl.urlopen(f"{self.base}/subs.vtt")
+            self.assertIsNone(subs.headers.get("Content-Length"))
+            self.assertTrue(subs.read().startswith(b"WEBVTT"))
+            self.assertEqual(str(len(MP4_BYTES)), media.headers.get("Content-Length"))
+            self.assertIsNotNone(page.headers.get("Content-Length"), "only the downloader checks lengths")
+            media.read()
+            page.read()
 
     def test_http_errors_are_raised_as_ytdlp_errors(self):
         from yt_dlp.networking.exceptions import HTTPError

@@ -34,6 +34,8 @@ object DownloadErrorMessages {
                 context.getString(R.string.download_err_no_space)
             Kind.MUX_FAILED ->
                 context.getString(R.string.download_err_mux)
+            Kind.EXTRACTOR_BROKEN ->
+                context.getString(R.string.download_err_extractor_broken)
             Kind.OTHER ->
                 context.getString(
                     R.string.download_err_generic,
@@ -48,6 +50,7 @@ object DownloadErrorMessages {
             Kind.INCOMPLETE_FRAGMENTS -> context.getString(R.string.download_err_incomplete_title)
             Kind.NO_SPACE -> context.getString(R.string.download_err_no_space_title)
             Kind.BOT_CHECK -> context.getString(R.string.download_err_bot_check_title)
+            Kind.EXTRACTOR_BROKEN -> context.getString(R.string.download_err_extractor_broken_title)
             else -> context.getString(R.string.download_err_title)
         }
     }

@@ -67,6 +67,24 @@ class YtDlpFailureClassifierTest {
     }
 
     @Test
+    fun crashedSiteExtractorIsExtractorBroken() {
+        val t = ExecutionException(
+            RuntimeException(
+                "PyException: DownloadError: ERROR: An extractor error has occurred. (caused by KeyError('title')); " +
+                    "please report this issue on  https://github.com/yt-dlp/yt-dlp/issues?q= , filling out the " +
+                    "appropriate issue template. Confirm you are on the latest version using  yt-dlp -U",
+            ),
+        )
+        assertEquals(YtDlpFailureClassifier.Kind.EXTRACTOR_BROKEN, YtDlpFailureClassifier.classify(t))
+    }
+
+    @Test
+    fun pageWithoutVideoIsUnsupported() {
+        val t = RuntimeException("RuntimeError: No playable video found on this page (Npr)")
+        assertEquals(YtDlpFailureClassifier.Kind.UNSUPPORTED_URL, YtDlpFailureClassifier.classify(t))
+    }
+
+    @Test
     fun rootMessageStripsPrefixes() {
         val t = ExecutionException(RuntimeException("DownloadError: ERROR: Unsupported URL: https://x.test/a"))
         assertEquals(

@@ -104,6 +104,9 @@ class DownloadHistoryActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (::store.isInitialized) reload()
+        val pump = org.gnosco.share2archivetoday.download.service.DownloadQueue
+        pump.pruneCompleted(this)
+        pump.pump(this)
     }
 
     override fun onDestroy() {

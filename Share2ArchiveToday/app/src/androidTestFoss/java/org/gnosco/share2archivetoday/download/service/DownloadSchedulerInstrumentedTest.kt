@@ -39,14 +39,14 @@ class DownloadSchedulerInstrumentedTest {
 
     @After
     fun tearDown() {
-        DownloadScheduler.cancel(context, "uidt-smoke")
-        DownloadScheduler.cancel(context, "uidt-wifi")
+        DownloadQueue.cancel(context, "uidt-smoke")
+        DownloadQueue.cancel(context, "uidt-wifi")
     }
 
     @Test
     fun schedulesAUserInitiatedJobAndCancelsIt() {
         ActivityScenario.launch(DownloadHistoryActivity::class.java).use {
-            assertTrue(DownloadScheduler.enqueue(context, request("uidt-smoke", wifiOnly = false)))
+            assertTrue(DownloadQueue.offer(context, request("uidt-smoke", wifiOnly = false)))
             val id = DownloadScheduler.jobIdFor("uidt-smoke")
             val job = scheduler.getPendingJob(id)
             assertNotNull(job)
@@ -54,8 +54,9 @@ class DownloadSchedulerInstrumentedTest {
             val network = job.requiredNetwork!!
             assertTrue(network.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET))
             assertFalse(network.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
+            assertFalse("must run behind a VPN", network.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN))
 
-            DownloadScheduler.cancel(context, "uidt-smoke")
+            DownloadQueue.cancel(context, "uidt-smoke")
             assertNull(scheduler.getPendingJob(id))
         }
     }
@@ -63,7 +64,7 @@ class DownloadSchedulerInstrumentedTest {
     @Test
     fun waitForWifiAddsTheUnmeteredConstraint() {
         ActivityScenario.launch(DownloadHistoryActivity::class.java).use {
-            assertTrue(DownloadScheduler.enqueue(context, request("uidt-wifi", wifiOnly = true)))
+            assertTrue(DownloadQueue.offer(context, request("uidt-wifi", wifiOnly = true)))
             val job = scheduler.getPendingJob(DownloadScheduler.jobIdFor("uidt-wifi"))!!
             assertTrue(job.requiredNetwork!!.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED))
         }
@@ -72,7 +73,7 @@ class DownloadSchedulerInstrumentedTest {
     @Test
     fun aSecondIdenticalStartDoesNotReplaceTheRunningJob() {
         ActivityScenario.launch(DownloadHistoryActivity::class.java).use {
-            assertTrue(DownloadScheduler.enqueue(context, request("uidt-smoke", wifiOnly = false)))
+            assertTrue(DownloadQueue.offer(context, request("uidt-smoke", wifiOnly = false)))
             val first = scheduler.getPendingJob(DownloadScheduler.jobIdFor("uidt-smoke"))
             assertTrue(DownloadScheduler.enqueue(context, request("uidt-smoke", wifiOnly = true)))
             val second = scheduler.getPendingJob(DownloadScheduler.jobIdFor("uidt-smoke"))
